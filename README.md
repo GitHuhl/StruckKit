@@ -8,9 +8,9 @@ toms, crashes, ride and hi-hats, plus an octave of hand drums and small percussi
 
 | | |
 |---|---|
-| Formats | CLAP. VST® 3 and AUv2 (macOS) build from source; ready-built in a later preview |
+| Formats | CLAP. VST® 3 and AUv2 (macOS) build from source; ready-built in 0.9.1 |
 | Platforms | Linux x86-64, macOS 26 or later on Apple Silicon. No Windows |
-| Version | 0.9.0 (preview) |
+| Version | 0.9.1 (preview) |
 | License | MIT |
 
 **Downloads:** ready-built plugins are in the

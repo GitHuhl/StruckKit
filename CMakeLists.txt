@@ -47,7 +47,7 @@ if(APPLE AND CMAKE_GENERATOR MATCHES "Makefiles"
 endif()
 
 # C is needed for DPF's pugl / dgl sources.
-project(StruckKit VERSION 0.9.0 LANGUAGES C CXX)
+project(StruckKit VERSION 0.9.1 LANGUAGES C CXX)
 
 if(APPLE)
     # DPF's DistrhoUI_macOS.mm and clap-wrapper's AUv2 view are Objective-C++. Enabled here rather

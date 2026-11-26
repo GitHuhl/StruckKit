@@ -5,6 +5,12 @@ All notable changes to StruckKit. Versions follow the git tags; the format is
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-11-26
+
+### Added
+
+- VST® 3 and, on the Mac, AUv2 in the download, beside the CLAP.
+
 ### Changed
 
 - Help opens the help page in a window of the plugin's own, not in the web browser. Nothing is
@@ -25,3 +31,5 @@ First public preview.
 ### Known gaps
 
 - See the README's Known gaps section.
+
+VST is a registered trademark of Steinberg Media Technologies GmbH.

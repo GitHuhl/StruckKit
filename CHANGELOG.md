@@ -5,6 +5,10 @@ All notable changes to StruckKit. Versions follow the git tags; the format is
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-08
+
+No changes; released with the other products at 0.9.2.
+
 ## [0.9.1] - 2026-11-26
 
 ### Added

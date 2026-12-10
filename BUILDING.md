@@ -185,9 +185,20 @@ VST is a registered trademark of Steinberg Media Technologies GmbH.
 
 ## NixOS
 
-Build inside a nix shell that provides the compiler, CMake, Ninja, pkg-config, Python 3, libGL
-(libglvnd) and the X11 libraries (libX11, libXext, libXrandr, libXcursor). On NixOS (`/etc/NIXOS`
-exists) the build turns on `STRUCKKIT_NIX_RPATH` itself and writes those `/nix/store` library
-directories into `StruckKit.clap`'s RUNPATH, so a host can `dlopen` it without `LD_LIBRARY_PATH`.
-Without it the plugin's libraries can't be found and hosts silently skip it. Check with
-`readelf -d build/StruckKit.clap | grep RUNPATH`. The plugin does not link D-Bus.
+Like GatorBass and HDS, StruckKit is a flake pinned to the same nixpkgs 24.05 tarball:
+
+```bash
+nix build github:GitHuhl/StruckKit#clap
+```
+
+That leaves the plugin at `result/lib/clap/StruckKit.clap`; copy or link it into `~/.clap/`. It runs
+the tests while building. The flake fetches DPF (with pugl), the CLAP SDK and uw-core itself, at the
+commits the submodules record, so no `tools/fetch_deps.sh` is needed. It builds the CLAP only (no
+VST3). When a submodule moves, update its `rev` in `flake.nix`.
+
+From a checkout, `nix-shell` (or `nix develop`) gives the CMake / Ninja / X11 / GL toolchain for the
+usual build above. On NixOS (`/etc/NIXOS` exists) the CMake build turns on `STRUCKKIT_NIX_RPATH`
+itself and writes the `/nix/store` library directories into `StruckKit.clap`'s RUNPATH, so a host
+can `dlopen` it without `LD_LIBRARY_PATH`; without that a host can't find libGL/libX11 and silently
+skips the plugin. Check with `readelf -d build/StruckKit.clap | grep RUNPATH`. The plugin does not
+link D-Bus.

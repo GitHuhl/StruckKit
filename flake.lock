@@ -1,0 +1,80 @@
+{
+  "nodes": {
+    "clap": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1781771681,
+        "narHash": "sha256-iQRy4+FNT2oun2pkl89A/bPZyv2R0YyF35IhkIwA1B0=",
+        "ref": "refs/heads/main",
+        "rev": "cd94482ba5941ae410809b6fbaed3bc851044270",
+        "revCount": 1718,
+        "type": "git",
+        "url": "https://github.com/free-audio/clap"
+      },
+      "original": {
+        "rev": "cd94482ba5941ae410809b6fbaed3bc851044270",
+        "type": "git",
+        "url": "https://github.com/free-audio/clap"
+      }
+    },
+    "dpf": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795206094,
+        "narHash": "sha256-pD2xPTSbIlf9HQgq2ftc90sTA4/K7TwZvMQr3rK3dyY=",
+        "ref": "refs/heads/main",
+        "rev": "1322d896c48e69e5af83224f6b6820a9d3e7d391",
+        "revCount": 2528,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/erickampman/DPF"
+      },
+      "original": {
+        "rev": "1322d896c48e69e5af83224f6b6820a9d3e7d391",
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/erickampman/DPF"
+      }
+    },
+    "nixpkgs": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1735665511,
+        "narHash": "sha256-m6KS4Y44VAxk5ZnELE2dzLbjPtKRGtsprphQC6A7Erk=",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixos/24.05/nixos-24.05.7376.b134951a4c9f/nixexprs.tar.xz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixos/24.05/nixos-24.05.7376.b134951a4c9f/nixexprs.tar.xz"
+      }
+    },
+    "root": {
+      "inputs": {
+        "clap": "clap",
+        "dpf": "dpf",
+        "nixpkgs": "nixpkgs",
+        "uw-core": "uw-core"
+      }
+    },
+    "uw-core": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795373269,
+        "narHash": "sha256-hBadP360BW3W8lhDdsbXHeO8UlYWMdsjPFzDapJ9W+I=",
+        "ref": "refs/heads/main",
+        "rev": "1acd39bf6bb1f14f165e9ef38500c64a392d6a47",
+        "revCount": 51,
+        "type": "git",
+        "url": "https://github.com/erickampman/uw-core"
+      },
+      "original": {
+        "rev": "1acd39bf6bb1f14f165e9ef38500c64a392d6a47",
+        "type": "git",
+        "url": "https://github.com/erickampman/uw-core"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

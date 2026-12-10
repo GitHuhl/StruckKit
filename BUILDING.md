@@ -182,3 +182,12 @@ same package list, the same `build/` folder, the same option names (`<PROJECT>_B
 - Its CMake target is `StruckKit-clap` (from its DPF days); the plugin is `build/StruckKit.clap` like the others' (until 2026-10-25 it was `build/bin/StruckKit.clap`: run `install-clap` again after updating).
 
 VST is a registered trademark of Steinberg Media Technologies GmbH.
+
+## NixOS
+
+Build inside a nix shell that provides the compiler, CMake, Ninja, pkg-config, Python 3, libGL
+(libglvnd) and the X11 libraries (libX11, libXext, libXrandr, libXcursor). On NixOS (`/etc/NIXOS`
+exists) the build turns on `STRUCKKIT_NIX_RPATH` itself and writes those `/nix/store` library
+directories into `StruckKit.clap`'s RUNPATH, so a host can `dlopen` it without `LD_LIBRARY_PATH`.
+Without it the plugin's libraries can't be found and hosts silently skip it. Check with
+`readelf -d build/StruckKit.clap | grep RUNPATH`. The plugin does not link D-Bus.

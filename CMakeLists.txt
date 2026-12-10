@@ -168,6 +168,27 @@ add_subdirectory(dpf)
 # directly. SHARED_RESOURCES=TRUE embeds DGL's DejaVu font (fontFace(NANOVG_DEJAVU_SANS_TTF));
 # USE_FILE_BROWSER=TRUE builds the file dialog Save / Load open (DISTRHO_UI_FILE_BROWSER).
 dpf__add_dgl_opengl(TRUE TRUE FALSE)
+# No D-Bus. DPF links libdbus whenever pkg-config finds it, only so the file dialog can ask the XDG
+# desktop portal; without HAVE_DBUS it uses its own X11 dialog. Dropping it removes an IPC client
+# from the plugin and libdbus-1 + libsystemd from its NEEDED list, which on NixOS is one more
+# library a host's loader can fail to find, and the plugin then silently fails to scan.
+if(UNIX AND NOT APPLE AND TARGET dgl-system-libs)
+    get_target_property(_sk_libs dgl-system-libs INTERFACE_LINK_LIBRARIES)
+    if(_sk_libs)
+        list(FILTER _sk_libs EXCLUDE REGEX "dbus")
+        set_property(TARGET dgl-system-libs PROPERTY INTERFACE_LINK_LIBRARIES "${_sk_libs}")
+    endif()
+    get_target_property(_sk_incs dgl-system-libs INTERFACE_INCLUDE_DIRECTORIES)
+    if(_sk_incs)
+        list(FILTER _sk_incs EXCLUDE REGEX "dbus")
+        set_property(TARGET dgl-system-libs PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${_sk_incs}")
+    endif()
+    get_target_property(_sk_defs dgl-system-libs-definitions INTERFACE_COMPILE_DEFINITIONS)
+    if(_sk_defs)
+        list(REMOVE_ITEM _sk_defs HAVE_DBUS)
+        set_property(TARGET dgl-system-libs-definitions PROPERTY INTERFACE_COMPILE_DEFINITIONS "${_sk_defs}")
+    endif()
+endif()
 # StruckKit's own namespace (UmpireDAW's docs/decisions.md, "DPF fork"): on macOS pugl names its
 # Objective-C classes after it, so two DPF binaries with the same one in a host collide.
 target_compile_definitions(dgl-opengl PUBLIC DGL_NAMESPACE=StruckKitDGL)
@@ -261,6 +282,34 @@ else()
     set_target_properties(StruckKit-clap PROPERTIES
         OUTPUT_NAME "StruckKit"
         PREFIX "" SUFFIX ".clap")
+endif()
+
+# --- NixOS: bake the library directories into the .clap's RUNPATH ---------------------------------
+# On NixOS libX11, libGL, libstdc++ etc. live in /nix/store, not /lib, so a .clap with bare NEEDED
+# entries and no RUNPATH fails dlopen() in any host that wasn't started with those paths in
+# LD_LIBRARY_PATH — and hosts just skip it ("doesn't even scan"). Auto-on when /etc/NIXOS exists;
+# -DSTRUCKKIT_NIX_RPATH=ON forces it elsewhere (e.g. a nix-shell on another distro).
+if(UNIX AND NOT APPLE)
+    if(EXISTS "/etc/NIXOS")
+        set(_sk_nix_default ON)
+    else()
+        set(_sk_nix_default OFF)
+    endif()
+    option(STRUCKKIT_NIX_RPATH "Embed link-time library dirs as RUNPATH (NixOS)" ${_sk_nix_default})
+    if(STRUCKKIT_NIX_RPATH)
+        set_target_properties(StruckKit-clap PROPERTIES
+            SKIP_BUILD_RPATH FALSE
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH_USE_LINK_PATH TRUE)
+        # Also record where the compiler's own runtime (libstdc++, libgcc_s) lives.
+        execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=libstdc++.so
+            OUTPUT_VARIABLE _sk_stdcxx OUTPUT_STRIP_TRAILING_WHITESPACE)
+        get_filename_component(_sk_stdcxx_dir "${_sk_stdcxx}" DIRECTORY)
+        if(IS_ABSOLUTE "${_sk_stdcxx_dir}")
+            set_property(TARGET StruckKit-clap APPEND PROPERTY INSTALL_RPATH "${_sk_stdcxx_dir}")
+        endif()
+        target_link_options(StruckKit-clap PRIVATE "-Wl,--enable-new-dtags")
+    endif()
 endif()
 
 # --- macOS: ad-hoc sign the .clap bundle ----------------------------------

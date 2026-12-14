@@ -96,8 +96,7 @@ void ResonatorBank::applyLoss(float gain) {
     }
 }
 
-void ResonatorBank::process(const float* in1, const float* in2, float* outL, float* outR, float* aux, int n,
-                            float* hiL, float* hiR) {
+void ResonatorBank::process(const float* in1, const float* in2, float* outL, float* outR, float* aux, int n) {
     const int groups = mPadded / kLanes;
 
     // Wake any sleeping group this block's input would drive to an audible level: a stroke (a pulse
@@ -116,21 +115,16 @@ void ResonatorBank::process(const float* in1, const float* in2, float* outL, flo
         if (std::max(pulse, steady) > 2.0f * mWakeLevel) mAwake[g] = true;   // hysteresis
     }
 
-    // The awake groups, as a list, so the hot loop stays a plain loop over lanes; those below the
-    // split come first (nLow of them), so the two output regions are two plain ranges.
-    const bool split = hiL && hiR;
+    // The awake groups, as a list, so the hot loop stays a plain loop over lanes.
     int awake[kMaxGroups];
     int na = 0;
-    for (int g = 0; g < groups; ++g) if (mAwake[g] && (!split || g < mSplitGroup)) awake[na++] = g;
-    const int nLow = na;
-    if (split) for (int g = std::max(0, mSplitGroup); g < groups; ++g) if (mAwake[g]) awake[na++] = g;
+    for (int g = 0; g < groups; ++g) if (mAwake[g]) awake[na++] = g;
 
     for (int s = 0; s < n; ++s) {
         const float x1 = in1 ? in1[s] : 0.0f;
         const float x2 = in2 ? in2[s] : 0.0f;
         float accL[kLanes] = {}, accR[kLanes] = {}, accA[kLanes] = {};
-        float accHL[kLanes] = {}, accHR[kLanes] = {};
-        for (int ai = 0; ai < nLow; ++ai) {
+        for (int ai = 0; ai < na; ++ai) {
             const int base = awake[ai] * kLanes;
             for (int l = 0; l < kLanes; ++l) {
                 const int i = base + l;
@@ -142,23 +136,10 @@ void ResonatorBank::process(const float* in1, const float* in2, float* outL, flo
                 accA[l] += y * mAux[i];
             }
         }
-        for (int ai = nLow; ai < na; ++ai) {
-            const int base = awake[ai] * kLanes;
-            for (int l = 0; l < kLanes; ++l) {
-                const int i = base + l;
-                const float y = mG1[i] * x1 + mG2[i] * x2 + mA1[i] * mY1[i] + mA2[i] * mY2[i];
-                mY2[i] = mY1[i];
-                mY1[i] = y;
-                accHL[l] += y * mL[i];
-                accHR[l] += y * mR[i];
-                accA[l]  += y * mAux[i];
-            }
-        }
-        float L = 0.0f, R = 0.0f, A = 0.0f, HL = 0.0f, HR = 0.0f;
-        for (int l = 0; l < kLanes; ++l) { L += accL[l]; R += accR[l]; A += accA[l]; HL += accHL[l]; HR += accHR[l]; }
+        float L = 0.0f, R = 0.0f, A = 0.0f;
+        for (int l = 0; l < kLanes; ++l) { L += accL[l]; R += accR[l]; A += accA[l]; }
         outL[s] = L;
         outR[s] = R;
-        if (split) { hiL[s] = HL; hiR[s] = HR; }
         if (aux) aux[s] = A;
     }
     // Every ~256 samples: flush denormals, and put to sleep the groups that have decayed far below

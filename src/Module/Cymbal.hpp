@@ -50,6 +50,9 @@ public:
         double hatGap        = 1.0;     // hats: rim-to-bottom-cymbal gap, in thicknesses (< 0 never
                                         // used; large = open, ~0 = closed, small = half-open)
         uint32_t seed        = 1;       // per-instrument imperfections (mode splitting, orientation)
+        int      maxModes    = 0;       // resonator budget (0 or > the bank's = the bank's maximum).
+                                        // Every mode below half the budget is kept; above, every
+                                        // k-th stands in for its neighbours. CPU cost ~ budget.
 
         bool operator==(const Config& o) const;
     };

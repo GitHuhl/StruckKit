@@ -60,7 +60,7 @@ inline double unit(uint32_t h) { return (double)(h & 0xFFFFFF) / (double)0x10000
 bool Cymbal::Config::operator==(const Config& o) const {
     return diameterInch == o.diameterInch && thicknessMm == o.thicknessMm
         && domeRise == o.domeRise && lossFactor == o.lossFactor && maxT60 == o.maxT60 && strikeRadius == o.strikeRadius
-        && hat == o.hat && hatGap == o.hatGap && seed == o.seed;
+        && hat == o.hat && hatGap == o.hatGap && seed == o.seed && maxModes == o.maxModes;
 }
 
 void Cymbal::setSampleRate(double sr) {
@@ -140,7 +140,8 @@ void Cymbal::rebuild() {
     // --- fit the budget: every mode up to half the bank, then every k-th above ---
     // Each m > 0 mode is a degenerate pair (cos and sin orientations), so it costs two resonators.
     auto cost = [](const Cand& x) { return x.m == 0 ? 1 : 2; };
-    const int budget = ResonatorBank::kMaxModes;
+    const int budget = (c.maxModes > 0 && c.maxModes < ResonatorBank::kMaxModes) ? c.maxModes
+                                                                                  : ResonatorBank::kMaxModes;
     int total = 0;
     for (const Cand& x : all) total += cost(x);
     size_t split = all.size();

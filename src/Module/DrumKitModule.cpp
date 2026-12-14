@@ -1149,6 +1149,12 @@ static constexpr double kRideDome        = 0.06;
 static constexpr double kRideLonger      = 0.7;     // times the crash loss factor
 static constexpr double kRideBowRadius   = 0.62;
 static constexpr double kRideBellRadius  = 0.12;
+// Resonators per hat. A hat is small and short-lived and its sound is mostly the dense top; the
+// budget keeps every mode below about 1 kHz and samples the rest (see Cymbal::Config::maxModes).
+#ifndef SK_HAT_MODE_BUDGET
+#define SK_HAT_MODE_BUDGET 1024
+#endif
+static constexpr int    kHatModeBudget   = SK_HAT_MODE_BUDGET;
 static constexpr double kHatLoss         = 0.0003;
 static constexpr double kHatOpenMaxT60   = 4.0;
 static constexpr double kHatHalfMaxT60   = 1.5;
@@ -1181,12 +1187,16 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         c.lossFactor   = kHatLoss;
         c.strikeRadius = kHatStrikeRadius;
         c.seed         = 37;
+        c.maxModes     = kHatModeBudget;
         const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
         if (drum == DrumHatOpen)      { c.hatGap = kHatOpenGap;                  c.maxT60 = kHatOpenMaxT60; }
         else if (drum == DrumHatHalf) { c.hatGap = 0.05 + 1.2 * (1.0 - sizzle); c.maxT60 = kHatHalfMaxT60; }
         else                          { c.hatGap = 0.0;                          c.maxT60 = kHatClosedMaxT60; }
-        softSec = 0.0003;
-        hardSec = 0.0001;
+        // Stick tip on bronze: a brief, stiff (Hertzian) contact. Hertz puts its length at
+        // velocity^(-1/5), so a stroke 10x softer stays on only ~1.6x longer: soft hats are
+        // quieter but nearly as bright, not dull (lengths set by ear).
+        softSec = 0.00008;
+        hardSec = 0.00005;
         return;
     }
     const double thick = mapExp(module->getParamValue(DrumKitParamItemCrashThin), 1.2, 0.6);

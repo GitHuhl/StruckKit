@@ -1163,7 +1163,7 @@ static constexpr double kHatOpenGap      = 50.0;    // thicknesses: never touche
 static constexpr double kHatStrikeRadius = 0.7;     // stick tip on the top cymbal's bow
 static constexpr double kHatChokeTau     = 0.006;   // ~6 ms fast-release when a newer hat chokes us
 // Output levels, set by ear so full-velocity strokes peak just under full scale.
-static constexpr double kCrashLevel      = 1.2;
+static constexpr double kCrashLevel      = 0.85;
 static constexpr double kRideLevel       = 0.7;
 static constexpr double kTipTrim         = 0.35;    // a tip stroke's sharper transient peaks higher
 static constexpr double kHatLevel        = 0.55;
@@ -1210,8 +1210,8 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         c.lossFactor   = loss * kRideLonger;
         c.strikeRadius = (drum == DrumRideBell) ? kRideBellRadius : kRideBowRadius;
         c.seed         = 51;
-        softSec        = 0.0002;
-        hardSec        = 0.00008;
+        softSec        = 0.00008;   // tip on bronze: Hertzian, soft ~1.6x the hard
+        hardSec        = 0.00005;
         return;
     }
     const bool   two    = (drum == DrumCrash2);
@@ -1223,8 +1223,10 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
     c.lossFactor   = loss;
     c.strikeRadius = 0.95 + (0.6 - 0.95) * stroke;
     c.seed         = two ? 23 : 11;
-    softSec        = 0.0006  + (0.00015 - 0.0006)  * stroke;
-    hardSec        = 0.00035 + (0.00008 - 0.00035) * stroke;
+    // Shoulder on the edge (stroke 0) through tip on the bow (1). Hertzian: a soft stroke stays on
+    // ~1.6x as long as a hard one, not several times, so soft crashes are quieter, not muffled.
+    softSec        = 0.00016 + (0.00008 - 0.00016) * stroke;
+    hardSec        = 0.00010 + (0.00005 - 0.00010) * stroke;
 }
 
 static void strikeCymbal(DrumKitState* st, Module* module) {

@@ -103,6 +103,12 @@ private:
     std::vector<double> mCumIn2;     // running sum of input-2 gain^2 in that order
     double  mHp = 0.0, mHpPrevIn = 0.0, mHpB = 0.0, mHpPrevInB = 0.0, mLp1 = 0.0, mLp2 = 0.0;   // forcing-noise filters
     uint32_t mRng = 0x0C1A5Bu;
+
+    // line spreading of the sampled modes (see rebuild)
+    bool     mSpread = false;
+    double   mSpreadCoef = 0.0, mSpreadNorm = 1.0;
+    double   mSpreadA[2] = {}, mSpreadB[2] = {};
+    uint32_t mSpreadRng[2] = { 0x9E37u, 0x7F4Au };
 };
 
 #endif /* Cymbal_hpp */

@@ -55,20 +55,36 @@ public:
         int    maxModes      = 8192;     // resonators (an m > 0 mode is two: its cos and sin twins)
         bool   nonlinear     = true;
         uint32_t seed        = 11;
+
+        // stick (the defaults are a crash stroke: shoulder, arm behind it)
+        double tipMass       = 0.08;     // kg, effective
+        double maxStickSpeed = 10.0;     // m/s at velocity 1
+
+        // hi-hat: a rigid bottom cymbal under the rim (see process): the top rim meets it at
+        // kContacts points around the circumference, through a Hertz contact.
+        bool   hat           = false;
+        double hatGapMm      = 20.0;     // rest gap rim -> bottom; < 0 = pressed together
+        double hatTiltMm     = 0.3;      // the clutch's tilt: the gap varies by +- this around the rim
     };
 
     void setSampleRate(double sr);
     void configure(const Config& c);
     void reset();
 
-    // velocity 0..1 maps to a stick speed of 0 .. kMaxStickSpeed; contact in seconds.
+    // velocity 0..1 maps to a stick speed of 0 .. maxStickSpeed; contact in seconds.
     void strike(float velocity, double contactSec);
+
+    // Hats: bring the top cymbal down onto its rest position (the pedal), silently, so a pressed
+    // hat starts at equilibrium rather than with the press itself as a click. Call after reset().
+    void settle();
 
     void process(float* outL, float* outR, int n);
 
     int    modeCount() const { return mCount; }
     double topFrequency() const { return mTopHz; }
     double strain() const { return mLastStrain; }   // |e|, for inspection
+    double maxRimMm() const { return mMaxRim * 1e3; } // largest rim displacement seen at a contact
+    double contactShare() const { return mContactSamples > 0 ? (double)mContactOn / mContactSamples : 0.0; }
 
 private:
     void rebuild();
@@ -82,7 +98,13 @@ private:
     // per mode (structure of arrays, fixed and aligned so the per-sample loops vectorise)
 public:
     static constexpr int kMaxModes = 4096;
+    #ifndef SHELL_CONTACTS
+#define SHELL_CONTACTS 3
+#endif
+    static constexpr int kContacts = SHELL_CONTACTS;
 private:
+    template <bool kHat> void run(float* outL, float* outR, int n);
+    void solveContacts(const float wFree[kContacts], float F[kContacts]);
     alignas(32) float mA1[kMaxModes] = {}, mA2[kMaxModes] = {}, mC[kMaxModes] = {};  // x[n+1] = A1 x[n] + A2 x[n-1] + C F[n]
     alignas(32) float mX1[kMaxModes] = {}, mX0[kMaxModes] = {};                     // x[n], x[n-1] (metres)
     alignas(32) float mStrike[kMaxModes] = {};                                      // phi_k at the strike point
@@ -95,6 +117,18 @@ private:
     double mStrikeForce = 0.0;            // peak of the Hann force pulse (N)
     double mLastStrain = 0.0;
     float  mNextL = 0.0f, mNextP = 0.0f;  // stretch sums of the latest x, for the next sample
+
+    // hi-hat contact
+    alignas(32) float mRim[kContacts][kMaxModes] = {};   // phi_k at each contact point on the rim
+    double mGap[kContacts] = {};                          // m, current (settle() ramps it)
+    double mGapTarget[kContacts] = {};
+    double mG[kContacts][kContacts] = {};                 // sum_k c_k rim_jk rim_ik: displacement per N
+    double mDL[kContacts] = {}, mDR[kContacts] = {};      // sum_k c_k rim_jk out_k: output per N
+    double mDA[kContacts] = {};                           // sum_k c_k rim_jk a_k: L per N
+    double mPrevPen[kContacts] = {};                      // penetration last sample (m)
+    double mHertzK = 0.0, mHuntCrossley = 0.0;
+    double mMaxRim = 0.0;
+    long   mContactOn = 0, mContactSamples = 0;
 };
 
 #endif /* ShellCymbal_hpp */

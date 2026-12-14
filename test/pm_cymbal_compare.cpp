@@ -3,6 +3,7 @@
 // measures and reports.
 //
 // Usage:  pm-cymbal-compare [out-dir] [maxModes] [maxFreqHz]
+//         pm-cymbal-compare out-dir hats [halfGapMm] [closedGapMm]
 //
 // For each model: modes used, real-time CPU cost of one ringing cymbal, and per time window the
 // level, spectral centroid and share above 6 kHz of a full-velocity crash. Each file plays the
@@ -125,7 +126,45 @@ static void report(const char* name, Stereo s, double cpuSec, int modes, double 
    if (!path.empty()) writeWav(path, s);
 }
 
+// Hi-hats: closed, half-open and open, current model at the plugin's defaults (14", 1.09 mm,
+// Sizzle 0.6) and the shell model with a rigid bottom cymbal.
+static void hats(const std::string& dir, double halfGapMm, double closedGapMm) {
+   const double contact = 0.00005;   // tip on bronze, hard
+   struct State { const char* name; double curGap, curT60, shellGap; };
+   const State states[3] = {
+      { "closed", 0.0, 0.12, closedGapMm },
+      { "half",   0.05 + 1.2 * 0.4, 1.5, halfGapMm },
+      { "open",   50.0, 4.0, 20.0 },
+   };
+   for (const State& st : states) {
+      {
+         Cymbal c; c.setSampleRate(kSR);
+         Cymbal::Config cf; cf.hat = true; cf.diameterInch = 14.0; cf.thicknessMm = 1.088; cf.lossFactor = 0.0003;
+         cf.strikeRadius = 0.7; cf.seed = 37; cf.hatGap = st.curGap; cf.maxT60 = st.curT60; cf.maxModes = 512;
+         c.configure(cf);
+         double cpu; Stereo s = renderHits(c, [&](Cymbal& m, float v) { m.strike(v, contact, 1.0); }, cpu);
+         const std::string nm = std::string("CURRENT hat ") + st.name;
+         report(nm.c_str(), s, cpu, c.modeCount(), 18000.0, dir.empty() ? "" : dir + "/hat_" + st.name + "_current.wav");
+      }
+      {
+         ShellCymbal c; c.setSampleRate(kSR);
+         ShellCymbal::Config cf; cf.hat = true; cf.diameterInch = 14.0; cf.thicknessMm = 1.088; cf.lossFactor = 0.0003;
+         cf.maxT60 = 4.0; cf.domeRise = 0.08; cf.strikeRadius = 0.7; cf.seed = 37; cf.hatGapMm = st.shellGap;
+         cf.tipMass = 0.03; cf.maxStickSpeed = 7.0;
+         c.configure(cf);
+         double cpu; Stereo s = renderHits(c, [&](ShellCymbal& m, float v) { m.settle(); m.strike(v, contact); }, cpu);
+         const std::string nm = std::string("SHELL   hat ") + st.name + " (gap " + std::to_string(st.shellGap) + " mm)";
+         report(nm.c_str(), s, cpu, c.modeCount(), c.topFrequency(), dir.empty() ? "" : dir + "/hat_" + st.name + "_shell.wav");
+         std::printf("  last hit: largest rim swing %.3f mm, in contact %.0f%% of samples\n", c.maxRimMm(), 100.0 * c.contactShare());
+      }
+   }
+}
+
 int main(int argc, char** argv) {
+   if (argc > 2 && std::string(argv[2]) == "hats") {
+      hats(argv[1], argc > 3 ? std::atof(argv[3]) : 0.3, argc > 4 ? std::atof(argv[4]) : -0.1);
+      return 0;
+   }
    const std::string dir = argc > 1 ? argv[1] : "";
    const int    maxModes = argc > 2 ? std::atoi(argv[2]) : 8192;
    const double maxFreq  = argc > 3 ? std::atof(argv[3]) : 16000.0;

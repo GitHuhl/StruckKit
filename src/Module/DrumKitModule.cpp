@@ -288,7 +288,7 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
         // A felt beater is soft and heavy: it stays on the head for milliseconds, and the felt
         // stiffens as it is crushed, so a hard stroke is a markedly briefer (brighter) contact.
         case DrumKick: case DrumKick2:
-                         hardSec = 0.0014;  softSec = 0.0045; break;
+                         hardSec = 0.0009;  softSec = 0.0030; break;
         case DrumSnare:  hardSec = 0.00025; softSec = 0.0010; break;
         case DrumSnare2: hardSec = 0.00025; softSec = 0.00025; force = 2.3; break;
         // Hands are soft and heavy next to a stick: fingers on a conga stay in contact a few ms,
@@ -356,8 +356,13 @@ static inline void cacheStrikeWeights(DrumKitState* st, double rho) {
     st->cachedRho = rho;
 }
 
+// higherMonopoleGain: the boost for the (0,2), (0,3), ... modes. Their ring-shaped nodes cancel
+// much of their volume flow, so on a big, low drum they radiate far less than the (0,1) pair; a
+// negative value (the default) means the same boost as the pair.
 static double fillHeadModes(DrumKitState* st, double rho, const Membrane::CoupledMode pair[2],
-                            const double pairExtraDamp[2], double monopoleGain, double axisymDamp) {
+                            const double pairExtraDamp[2], double monopoleGain, double axisymDamp,
+                            double higherMonopoleGain = -1.0) {
+    const double higherGain = (higherMonopoleGain < 0.0) ? monopoleGain : higherMonopoleGain;
     cacheStrikeWeights(st, rho);
     const double j01 = kMembraneIndex[0].j;
     double energy = 0.0;
@@ -369,7 +374,7 @@ static double fillHeadModes(DrumKitState* st, double rho, const Membrane::Couple
     }
     for (int k = 1; k < kMembraneIndexCount && nb < ModalBank::kMaxModes; ++k) {
         const MembraneModeIndex& m = kMembraneIndex[k];
-        const double amp = st->strikeWeights[k] * ((m.m == 0) ? monopoleGain : 1.0);
+        const double amp = st->strikeWeights[k] * ((m.m == 0) ? higherGain : 1.0);
         st->bodyModes[nb++] = { (float)(m.j / j01), (float)amp, (float)((m.m == 0) ? axisymDamp : 1.0) };
         energy += amp * amp;
     }
@@ -786,19 +791,20 @@ struct KickSpec {
 };
 static inline KickSpec kickSpec(DrumVoiceType drum) {
     //                              f0    air   reso   T60   bend   (set by ear)
-    if (drum == DrumKick2) return { 60.0, 0.16, 1.10, 0.45, 0.10 };   // 20", tighter
-    return                        { 50.0, 0.12, 1.05, 0.60, 0.12 };   // 22", deeper
+    if (drum == DrumKick2) return { 60.0, 0.16, 1.10, 0.45, 0.24 };   // 20", tighter
+    return                        { 50.0, 0.12, 1.05, 0.60, 0.30 };   // 22", deeper
 }
 static constexpr double kKickResonantMass = 1.0;
 static constexpr double kKickPortLoss     = 0.45;   // T60 factor on the pair's out-of-phase mode
-static constexpr double kKickMonopoleGain = 3.5;
+static constexpr double kKickMonopoleGain = 9.0;
+static constexpr double kKickHigherMonopole = 1.0;   // no boost: the (0,2), (0,3) rings largely cancel
 static constexpr double kKickAxisymDamp   = 0.85;
 static constexpr float  kKickDampTilt     = 1.1f;   // the pillow eats the highs
 static constexpr double kKickStrikeRho    = 0.12;   // the beater hits near the centre
 static constexpr double kKickBodyLevel    = 0.62;
 static constexpr double kKickSlapHz       = 2600.0;
 static constexpr double kKickSlapTau      = 0.0009;
-static constexpr double kKickSlapLevel    = 0.12;
+static constexpr double kKickSlapLevel    = 0.45;
 
 static void renderKick(DrumKitState* st, float level, float* outL, float* outR, uint32_t count) {
     const double   sr   = st->sampleRate;
@@ -808,7 +814,8 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
     Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
     // Mode 0 moves both heads together (air barely compressed); mode 1 pumps air through the port.
     const double pairDamp[2] = { 1.0, kKickPortLoss };
-    const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp);
+    const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp,
+                                            kKickHigherMonopole);
     st->bank.setMaterial(st->bodyMaterial);
     st->bank.invalidate();
     st->bank.setModeCount(st->bodyMaterial.count);

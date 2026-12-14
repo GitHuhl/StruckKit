@@ -434,7 +434,14 @@ int main(int argc, char** argv) {
             rock.push_back({ b0 + 6 * e8, snare, 0xFFFF });
          }
          rock.push_back({ 0.0, crash, 0xF000 });
-         std::stable_sort(rock.begin(), rock.end(), [](const Hit& a, const Hit& b) { return a.at < b.at; });
+         // Limbs never land exactly together: hits due at the same time go kick, snare, then
+         // hats and crash, and no two land closer than 7 ms.
+         auto rank = [&](uint8_t n) { return n == kick ? 0 : n == snare ? 1 : 2; };
+         std::stable_sort(rock.begin(), rock.end(), [&](const Hit& a, const Hit& b) {
+            return a.at < b.at - 1e-9 || (std::fabs(a.at - b.at) <= 1e-9 && rank(a.note) < rank(b.note));
+         });
+         for (size_t i = 1; i < rock.size(); ++i)
+            rock[i].at = std::max(rock[i].at, rock[i - 1].at + 0.007);
          writeWav(outDir + "/rock_beat.wav", render(rock, 32 * e8 + 2.0, {}));
       }
 

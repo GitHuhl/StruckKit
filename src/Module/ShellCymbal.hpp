@@ -84,6 +84,9 @@ public:
     double topFrequency() const { return mTopHz; }
     double strain() const { return mLastStrain; }   // |e|, for inspection
     double maxRimMm() const { return mMaxRim * 1e3; } // largest rim displacement seen at a contact
+    long   impacts() const { return mImpacts; }
+    double meanNormalN() const { return mContactSamples > 0 ? mSumN / mContactSamples : 0.0; }
+    double meanFrictionN() const { return mContactSamples > 0 ? mSumT / mContactSamples : 0.0; }       // separate rim collisions since the strike
     double contactShare() const { return mContactSamples > 0 ? (double)mContactOn / mContactSamples : 0.0; }
 
 private:
@@ -120,6 +123,12 @@ private:
 
     // hi-hat contact
     alignas(32) float mRim[kContacts][kMaxModes] = {};   // phi_k at each contact point on the rim
+    alignas(32) float mSlip[kContacts][kMaxModes] = {};  // (h/2) dphi_k/dr there: in-plane slip per unit x_k
+    double mGt[kContacts] = {};                           // sum_k c_k slip_jk^2
+    double mPrevSlipPos[kContacts] = {};                  // slip coordinate at the end of last sample
+    // felt clutch at the centre: up-down (m = 0 modes) and tilt about two axes (m = 1 modes)
+    struct Sparse { std::vector<int> idx; std::vector<float> g; double G = 0.0; double prev = 0.0; double c = 0.0; };
+    Sparse mClutch[3];
     double mGap[kContacts] = {};                          // m, current (settle() ramps it)
     double mGapTarget[kContacts] = {};
     double mG[kContacts][kContacts] = {};                 // sum_k c_k rim_jk rim_ik: displacement per N
@@ -128,7 +137,9 @@ private:
     double mPrevPen[kContacts] = {};                      // penetration last sample (m)
     double mHertzK = 0.0, mHuntCrossley = 0.0;
     double mMaxRim = 0.0;
-    long   mContactOn = 0, mContactSamples = 0;
+    long   mContactOn = 0, mContactSamples = 0, mImpacts = 0;
+    bool   mWasInContact = false;
+    double mSumN = 0.0, mSumT = 0.0;
 };
 
 #endif /* ShellCymbal_hpp */

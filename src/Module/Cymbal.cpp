@@ -34,9 +34,6 @@ constexpr int    kSubBlock     = 32;
 // Decayed modes stop being computed: a group of modes sleeps once it is this far below the loudest
 // (about -70 dB). High modes die first (T60 ~ 1/f), so a ringing cymbal sheds its top as it fades.
 constexpr float  kModeSleep    = 3.0e-4f;
-// Line spreading (see rebuild): modulator bandwidth as a fraction of the sampled comb's spacing
-// (set by ear: wide enough to fill the gaps, so no beating comb, narrow enough to keep the lines).
-constexpr double kSpreadWidth  = 0.5;
 
 // Cascade. N = (rim swing / thickness)^2 with the swing in mm; kDispPerMm converts the bank's rim
 // observation to mm (set by ear so a full-velocity edge crash on a 20" x 0.85 mm cymbal blooms
@@ -170,18 +167,11 @@ void Cymbal::rebuild() {
     modes.reserve(budget);
     const double rStrike = std::min(c.strikeRadius, 0.999);
     double irEnergy = 0.0;
-    int    splitRes = -1, keptSampled = 0;
-    double fSampledLo = 0.0, fSampledHi = 0.0;
     for (size_t i = 0; i < all.size(); ++i) {
         const bool sampled = i >= split;
         if (sampled && (i - split) % (size_t)stride != 0) continue;
         const Cand& x = all[i];
         if ((int)modes.size() + cost(x) > budget) break;
-        if (sampled) {
-            if (splitRes < 0) { splitRes = (int)modes.size(); fSampledLo = x.f; }
-            fSampledHi = x.f;
-            ++keptSampled;
-        }
 
         // Each kept mode above the split stands in for `stride` of its neighbours.
         const double dens = sampled ? std::sqrt((double)stride) : 1.0;
@@ -233,30 +223,6 @@ void Cymbal::rebuild() {
     }
     mBank.setModes(modes.data(), (int)modes.size());
     mBank.setSleepThreshold(kModeSleep);
-
-    // Line spreading for the sampled region: each kept mode there stands in for `stride` real ones,
-    // so the region is a sparse comb of loud lines that beat against each other (a metallic,
-    // phasey shimmer) where the real plate has a dense forest. Multiplying that region by
-    // unit-power noise band-limited to half the comb's spacing spreads each line over the gap it
-    // stands for: same energy and envelope, without the comb.
-    mSpread = stride > 1 && splitRes >= 0 && keptSampled > 1;
-    mBank.setSplit(mSpread ? splitRes : ResonatorBank::kMaxModes);
-    if (mSpread) {
-        const double spacing = (fSampledHi - fSampledLo) / (double)(keptSampled - 1);
-        mSpreadCoef = 1.0 - std::exp(-2.0 * M_PI * (kSpreadWidth * spacing) / mSampleRate);
-        // Unit power: measure the two-pole lowpass's output variance on the same noise.
-        uint32_t r = 0x51DEu;
-        double a = 0.0, b = 0.0, acc = 0.0;
-        const int N = 1 << 16;
-        for (int i = 0; i < N + 4096; ++i) {
-            r = r * 1664525u + 1013904223u;
-            const double w = (double)((int32_t)(r >> 8) - 8388608) / 8388608.0;
-            a += mSpreadCoef * (w - a);
-            b += mSpreadCoef * (a - b);
-            if (i >= 4096) acc += b * b;
-        }
-        mSpreadNorm = 1.0 / std::sqrt(std::max(1e-30, acc / N));
-    }
 
     // Cascade bookkeeping: forcing below the front reaches the modes below it, so keep the running
     // sum of their input-2 gains squared, in frequency order, to know how much energy a given
@@ -347,24 +313,7 @@ void Cymbal::processSubBlock(float* outL, float* outR, int len) {
         force[i] = (float)(sigma * mLp2);
     }
     renderStrike(ex, len);
-    if (mSpread) {
-        float hiL[kSubBlock], hiR[kSubBlock];
-        mBank.process(ex, force, outL, outR, aux, len, hiL, hiR);
-        for (int i = 0; i < len; ++i) {
-            // Independent modulators left and right: the spread lines decorrelate, as a real
-            // forest of modes does across a stereo pair.
-            for (int c = 0; c < 2; ++c) {
-                mSpreadRng[c] = mSpreadRng[c] * 1664525u + 1013904223u;
-                const double w = (double)((int32_t)(mSpreadRng[c] >> 8) - 8388608) / 8388608.0;
-                mSpreadA[c] += mSpreadCoef * (w - mSpreadA[c]);
-                mSpreadB[c] += mSpreadCoef * (mSpreadA[c] - mSpreadB[c]);
-            }
-            outL[i] += hiL[i] * (float)(mSpreadB[0] * mSpreadNorm);
-            outR[i] += hiR[i] * (float)(mSpreadB[1] * mSpreadNorm);
-        }
-    } else {
-        mBank.process(ex, force, outL, outR, aux, len);
-    }
+    mBank.process(ex, force, outL, outR, aux, len);
 
     // The rim: its swing (for the nonlinearity) and, on a hat, how far it presses into the bottom
     // cymbal (aux is rim displacement, positive towards it).

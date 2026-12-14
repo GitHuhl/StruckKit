@@ -1168,7 +1168,7 @@ static constexpr double kHatOpenGap      = 50.0;    // thicknesses: never touche
 static constexpr double kHatStrikeRadius = 0.7;     // stick tip on the top cymbal's bow
 static constexpr double kHatChokeTau     = 0.006;   // ~6 ms fast-release when a newer hat chokes us
 // Output levels, set by ear so full-velocity strokes peak just under full scale.
-static constexpr double kCrashLevel      = 0.70;
+static constexpr double kCrashLevel      = 0.85;
 static constexpr double kRideLevel       = 0.7;
 static constexpr double kTipTrim         = 0.35;    // a tip stroke's sharper transient peaks higher
 static constexpr double kHatLevel        = 0.55;

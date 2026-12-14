@@ -38,6 +38,12 @@ constexpr double kOutputGain    = 0.012;  // m/s of modal velocity -> output uni
 // bronze (E* = E / (2 (1 - nu^2))) with R the rounding of the rims where they meet (estimate), and
 // lambda the Hunt-Crossley loss of a bronze-on-bronze impact (restitution ~0.7 at ~0.1 m/s; estimate).
 constexpr double kRimRadius   = 0.001;   // m
+// Rim friction: dry bronze on bronze, Coulomb, smoothed to viscous below kSlipEps (estimate).
+constexpr double kFriction    = 0.25;
+constexpr double kSlipEps     = 1.0e-3;  // m/s
+// Felt clutch (estimates): dashpots on the centre's up-down motion and on its tilt.
+constexpr double kClutchTrans = 30.0;    // N s / m
+constexpr double kClutchTilt  = 0.02;    // N m s / rad
 constexpr double kHuntCrossley = 2.0;    // s/m
 
 inline uint32_t hashMode(uint32_t seed, int m, int n) {
@@ -69,8 +75,9 @@ void ShellCymbal::configure(const Config& c) {
 
 void ShellCymbal::reset() {
     mNextL = mNextP = 0.0f;
-    for (int j = 0; j < kContacts; ++j) { mGap[j] = mGapTarget[j]; mPrevPen[j] = 0.0; }
-    mMaxRim = 0.0; mContactOn = mContactSamples = 0;
+    for (int j = 0; j < kContacts; ++j) { mGap[j] = mGapTarget[j]; mPrevPen[j] = 0.0; mPrevSlipPos[j] = 0.0; }
+    for (Sparse& sp : mClutch) sp.prev = 0.0;
+    mMaxRim = 0.0; mContactOn = mContactSamples = 0; mImpacts = 0; mWasInContact = false; mSumN = mSumT = 0.0;
     std::fill_n(mX1, kMaxModes, 0.0f);
     std::fill_n(mX0, kMaxModes, 0.0f);
     mStrikePos = -1;
@@ -168,12 +175,13 @@ void ShellCymbal::rebuild() {
         }
     }
     // Hi-hat: each mode's shape at the contact points (the rim, at angles spread around it).
-    std::vector<float> Rim[kContacts];
+    std::vector<float> Rim[kContacts], Slip[kContacts];
     if (c.hat) {
         for (const Cand& x : all) {
             const int need = (x.m == 0) ? 1 : 2;
             if ((int)Rim[0].size() + need > (int)A1.size()) break;
             const double phiR = shapeAt(x.table, x.m, x.lam, 0.999);
+            const double dPhiR = (phiR - shapeAt(x.table, x.m, x.lam, 0.989)) / 0.010;   // d/dr, unit disc
             const uint32_t hsh = hashMode(c.seed, x.m, x.n);
             const double psi = 2.0 * M_PI * unit(hsh);
             for (int part = 0; part < need; ++part)
@@ -182,6 +190,7 @@ void ShellCymbal::rebuild() {
                     const double ph = x.m * (th - psi);
                     const double ang = (x.m == 0) ? 1.0 : (part == 0 ? std::cos(ph) : std::sin(ph));
                     Rim[j].push_back((float)(phiR * ang));
+                    Slip[j].push_back((float)(0.5 * h * dPhiR / a * ang));
                 }
         }
     }
@@ -195,7 +204,44 @@ void ShellCymbal::rebuild() {
     }
     for (int j = 0; j < kContacts; ++j) {
         std::fill_n(mRim[j], kMaxModes, 0.0f);
-        if (c.hat) std::copy(Rim[j].begin(), Rim[j].end(), mRim[j]);
+        std::fill_n(mSlip[j], kMaxModes, 0.0f);
+        if (c.hat) {
+            std::copy(Rim[j].begin(), Rim[j].end(), mRim[j]);
+            std::copy(Slip[j].begin(), Slip[j].end(), mSlip[j]);
+        }
+        mGt[j] = 0.0;
+        for (int k = 0; k < mCount; ++k) mGt[j] += (double)mC[k] * mSlip[j][k] * mSlip[j][k];
+    }
+    // Felt clutch: which modes move the centre (m = 0: up-down) or tilt it (m = 1, about the x and
+    // y axes), and by how much. Only on hats.
+    for (Sparse& sp : mClutch) { sp.idx.clear(); sp.g.clear(); sp.G = 0.0; sp.prev = 0.0; }
+    if (c.hat) {
+        mClutch[0].c = kClutchTrans;
+        mClutch[1].c = mClutch[2].c = kClutchTilt;
+        int k = 0;
+        for (const Cand& x : all) {
+            const int need = (x.m == 0) ? 1 : 2;
+            if (k + need > mCount) break;
+            if (x.m == 0) {
+                const double g0 = shapeAt(x.table, 0, x.lam, 0.0);
+                mClutch[0].idx.push_back(k); mClutch[0].g.push_back((float)g0);
+            } else if (x.m == 1) {
+                // slope at the centre (per metre), split into the two tilt axes by orientation
+                const double d0 = shapeAt(x.table, 1, x.lam, 0.01) / 0.01 / a;
+                const uint32_t hsh = hashMode(c.seed, x.m, x.n);
+                const double psi = 2.0 * M_PI * unit(hsh);
+                for (int part = 0; part < 2; ++part) {
+                    // cos(theta - psi) / sin(theta - psi) as a gradient: x-component and y-component
+                    const double gx = part == 0 ? std::cos(psi) : -std::sin(psi);
+                    const double gy = part == 0 ? std::sin(psi) :  std::cos(psi);
+                    mClutch[1].idx.push_back(k + part); mClutch[1].g.push_back((float)(d0 * gx));
+                    mClutch[2].idx.push_back(k + part); mClutch[2].g.push_back((float)(d0 * gy));
+                }
+            }
+            k += need;
+        }
+        for (Sparse& sp : mClutch)
+            for (size_t q = 0; q < sp.idx.size(); ++q) sp.G += (double)mC[sp.idx[q]] * sp.g[q] * sp.g[q];
     }
     for (int j = 0; j < kContacts; ++j) {
         mDL[j] = mDR[j] = mDA[j] = 0.0;
@@ -244,7 +290,7 @@ void ShellCymbal::settle() {
         run<true>(l, r, 64);
     }
     for (int j = 0; j < kContacts; ++j) mGap[j] = mGapTarget[j];
-    mMaxRim = 0.0; mContactOn = mContactSamples = 0;
+    mMaxRim = 0.0; mContactOn = mContactSamples = 0; mImpacts = 0; mWasInContact = false; mSumN = mSumT = 0.0; mImpacts = 0;
 }
 
 // Solve the contact forces for this sample, implicitly: the rim's position at the end of the
@@ -351,16 +397,49 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
             ++mContactSamples;
             bool any = false;
             for (int j = 0; j < kContacts; ++j) any |= Fc[j] > 0.0f;
+            if (any && !mWasInContact) ++mImpacts;
+            mWasInContact = any;
             if (any) {
                 ++mContactOn;
-                // The contact pushes the rim back (up, away from the bottom cymbal): correct every
-                // mode's new position, and the stretch sums with it.
+                // Friction where the rims press: the slip coordinate's free motion this sample
+                // (q = sum slip_k x_k), then the implicit viscous-below-eps Coulomb force,
+                // F = -c v / (1 + c G / dt), capped at mu N.
+                float Ft[kContacts] = {};
+                const double dt = 1.0 / mSampleRate;
                 for (int j = 0; j < kContacts; ++j) {
                     if (Fc[j] <= 0.0f) continue;
-                    const float fj = Fc[j];
-                    const float* rj = mRim[j];
-                    for (int k = 0; k < N; ++k) x1[k] -= cc[k] * fj * rj[k];
+                    const float* sj = mSlip[j];
+                    float q1[8] = {}, q0[8] = {};
+                    for (int i = 0; i < N; i += 8)
+                        for (int l = 0; l < 8; ++l) { q1[l] += sj[i + l] * x1[i + l]; q0[l] += sj[i + l] * x0[i + l]; }
+                    double qf = 0.0, qn = 0.0;
+                    for (int l = 0; l < 8; ++l) { qf += q1[l]; qn += q0[l]; }
+                    const double cap = kFriction * (double)Fc[j];
+                    const double c   = cap / kSlipEps;
+                    const double v   = (qf - qn) / dt;
+                    const double f   = -c * v / (1.0 + c * mGt[j] / dt);
+                    Ft[j] = (float)std::max(-cap, std::min(cap, f));
+                    mSumN += Fc[j]; mSumT += std::fabs(Ft[j]);
                 }
+                // Apply both: the contact pushes the rim up (away from the bottom cymbal), friction
+                // along its slip; correct every mode's new position, the output and the stretch sums.
+                float dL[8] = {}, dR[8] = {};
+                for (int j = 0; j < kContacts; ++j) {
+                    if (Fc[j] <= 0.0f) continue;
+                    const float fn = Fc[j], ft = Ft[j];
+                    const float* rj = mRim[j];
+                    const float* sj = mSlip[j];
+                    for (int i = 0; i < N; i += 8)
+                        for (int l = 0; l < 8; ++l) {
+                            const int k = i + l;
+                            const float d = cc[k] * (ft * sj[k] - fn * rj[k]);
+                            x1[k] += d;
+                            dL[l] += d * oL[k];
+                            dR[l] += d * oR[k];
+                        }
+                }
+                for (int l = 0; l < 8; ++l) { corrL += dL[l]; corrR += dR[l]; }
+                // stretch sums of the corrected positions, for the next sample
                 float cL[8] = {}, cP[8] = {};
                 for (int i = 0; i < N; i += 8)
                     for (int l = 0; l < 8; ++l) {
@@ -370,11 +449,34 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                     }
                 mNextL = 0.0f; mNextP = 0.0f;
                 for (int l = 0; l < 8; ++l) { mNextL += cL[l]; mNextP += cP[l]; }
-                for (int j = 0; j < kContacts; ++j) {
-                    corrL -= (float)(Fc[j] * mDL[j]);
-                    corrR -= (float)(Fc[j] * mDR[j]);
+            }
+
+            // Felt clutch: three implicit dashpots on sparse coordinates (centre up-down, two tilts).
+            {
+                const double dt = 1.0 / mSampleRate;
+                for (Sparse& sp : mClutch) {
+                    const size_t m = sp.idx.size();
+                    if (m == 0) continue;
+                    double q = 0.0;
+                    for (size_t i = 0; i < m; ++i) q += (double)sp.g[i] * x1[sp.idx[i]];
+                    const double f = -sp.c * ((q - sp.prev) / dt) / (1.0 + sp.c * sp.G / dt);
+                    double qNew = 0.0;
+                    for (size_t i = 0; i < m; ++i) {
+                        const int k = sp.idx[i];
+                        const float before = x1[k];
+                        const float d = (float)(cc[k] * f * sp.g[i]);
+                        x1[k] = before + d;
+                        corrL += d * oL[k];
+                        corrR += d * oR[k];
+                        // keep the stretch sums current (only a few modes change here)
+                        mNextL += ak[k] * d;
+                        mNextP += bk[k] * (x1[k] * x1[k] - before * before);
+                        qNew += (double)sp.g[i] * x1[k];
+                    }
+                    sp.prev = qNew;
                 }
             }
+
         }
         float L = 0.0f, R = 0.0f;
         for (int l = 0; l < 8; ++l) { L += accOL[l]; R += accOR[l]; }

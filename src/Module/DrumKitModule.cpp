@@ -161,32 +161,12 @@ static inline uint32_t chokeGroupForDrum(DrumVoiceType drum) {
 
 // ---- Kick synthesis ----
 
-static constexpr double kKickAttackSec = 0.0008;  // ~0.8 ms attack ramp (no thump-click)
 static constexpr double kOutScale      = 0.9;     // leave a little headroom
 
 // Bipolar white noise in [-1, 1), for the beater click.
 static inline float lcgBipolar(uint32_t& s) {
     s = s * 1664525u + 1013904223u;
     return (float)((int32_t)(s >> 8) - 8388608) / 8388608.0f;
-}
-
-// Kick voicing. The pitch drops exponentially from startFreq to endFreq (the
-// classic "thump"); amplitude decays exponentially; a brief noise burst adds
-// the beater attack. C (kick) is deep and long, D (kick2) tighter and higher.
-struct KickParams {
-    double startFreq;   // Hz at the strike
-    double endFreq;     // Hz the pitch settles to
-    double pitchTau;    // s, pitch-drop time constant
-    double ampDecay;    // s, amplitude decay time constant
-    double clickTau;    // s, beater-click decay
-    float  clickLevel;  // beater-click amount
-};
-
-static inline KickParams kickParamsFor(DrumVoiceType drum) {
-    if (drum == DrumKick2) {
-        return { 230.0, 68.0, 0.026, 0.24, 0.0015, 0.45f };  // D: higher-pitched, tighter
-    }
-    return     { 170.0, 46.0, 0.034, 0.34, 0.0018, 0.40f };  // C: deeper, longer
 }
 
 // ---- Filters ----
@@ -238,7 +218,6 @@ struct DrumKitState {
     // Active-voice synthesis state.
     bool     playing = false;
     uint64_t agePos  = 0;          // samples since the current strike
-    double   phase   = 0.0;        // kick body oscillator phase (radians)
     float    velAmp  = 1.0f;       // velocity-scaled amplitude latched at strike
     uint32_t rng     = 0x1234567u; // noise generator
     float    chokeGain = 1.0f;     // hi-hat fast-release multiplier (1 → 0 on choke)
@@ -283,7 +262,6 @@ struct DrumKitState {
 };
 
 static inline void resetVoiceDSP(DrumKitState* st) {
-    st->phase = 0.0;
     st->nz1 = st->nz2 = st->nz3 = st->nz4 = 0.0;
     for (auto& z : st->residZ) { z[0] = z[1] = 0.0; }
     st->chokeGain = 1.0f;
@@ -307,6 +285,10 @@ static constexpr float  kModalSilence  = 2.0e-5f;       // bank state below this
 static inline void contactRange(DrumVoiceType drum, double& hardSec, double& softSec, double& force) {
     force = 1.0;
     switch (drum) {
+        // A felt beater is soft and heavy: it stays on the head for milliseconds, and the felt
+        // stiffens as it is crushed, so a hard stroke is a markedly briefer (brighter) contact.
+        case DrumKick: case DrumKick2:
+                         hardSec = 0.0014;  softSec = 0.0045; break;
         case DrumSnare:  hardSec = 0.00025; softSec = 0.0010; break;
         case DrumSnare2: hardSec = 0.00025; softSec = 0.00025; force = 2.3; break;
         // Hands are soft and heavy next to a stick: fingers on a conga stay in contact a few ms,
@@ -779,6 +761,105 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(kModalSilence)) { st->playing = false; }
 }
 
+// ---- Kick ----
+//
+// The toms' two-headed drum (see Toms), made big and pillowed: a 22" (C) or 20" (D) shell, a
+// felt beater, a ported front head. What makes it a kick:
+//
+//   size     the (0,1) pair lands at ~50-60 Hz; the deep shell holds a lot of air, so the air
+//            spring between the heads is soft and the pair close together;
+//   port     the front head's hole lets the enclosed air leak, softening the spring further and
+//            taking energy out of the out-of-phase partner of the pair (the "boom" stays, the
+//            "boing" goes);
+//   pillow   a pillow resting on the heads: short T60 and a steep damping tilt, so the upper
+//            modes die fast and the low monopole pair carries the note;
+//   beater   felt: a long contact (see contactRange) that shortens with force, so soft strokes
+//            are round and hard ones grow a beater slap; plus the felt's own brief slap noise;
+//   bend     tension modulation, as on the toms but stronger: a big, slack head stretched hard.
+
+struct KickSpec {
+    double f0;           // batter (0,1) in vacuo, Hz
+    double airSpring;    // ka / wb^2 (with the port's leak)
+    double reso;         // front head's tuning against the batter
+    double t60;          // s, the pillowed pair's ring
+    double bend;         // fractional pitch rise of a full stroke
+};
+static inline KickSpec kickSpec(DrumVoiceType drum) {
+    //                              f0    air   reso   T60   bend   (set by ear)
+    if (drum == DrumKick2) return { 60.0, 0.16, 1.10, 0.45, 0.10 };   // 20", tighter
+    return                        { 50.0, 0.12, 1.05, 0.60, 0.12 };   // 22", deeper
+}
+static constexpr double kKickResonantMass = 1.0;
+static constexpr double kKickPortLoss     = 0.45;   // T60 factor on the pair's out-of-phase mode
+static constexpr double kKickMonopoleGain = 3.5;
+static constexpr double kKickAxisymDamp   = 0.85;
+static constexpr float  kKickDampTilt     = 1.1f;   // the pillow eats the highs
+static constexpr double kKickStrikeRho    = 0.12;   // the beater hits near the centre
+static constexpr double kKickBodyLevel    = 0.62;
+static constexpr double kKickSlapHz       = 2600.0;
+static constexpr double kKickSlapTau      = 0.0009;
+static constexpr double kKickSlapLevel    = 0.12;
+
+static void renderKick(DrumKitState* st, float level, float* outL, float* outR, uint32_t count) {
+    const double   sr   = st->sampleRate;
+    const KickSpec spec = kickSpec(st->drum);
+
+    Membrane::CoupledMode pair[2];
+    Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
+    // Mode 0 moves both heads together (air barely compressed); mode 1 pumps air through the port.
+    const double pairDamp[2] = { 1.0, kKickPortLoss };
+    const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp);
+    st->bank.setMaterial(st->bodyMaterial);
+    st->bank.invalidate();
+    st->bank.setModeCount(st->bodyMaterial.count);
+    st->bank.setDecayT60((float)spec.t60);
+    st->bank.setDampTilt(kKickDampTilt);
+    st->bank.setBrightness(0.0f);
+
+    const double pairT60 = spec.t60 * kKickAxisymDamp * std::pow(pair[0].ratio, -(double)kKickDampTilt);
+    const double bendTau = pairT60 / (2.0 * kLn1000);
+    const double bend    = spec.bend * (double)st->velAmp * (double)st->velAmp;
+
+    const float    bodyGain = (float)(kKickBodyLevel * kOutScale) * level * kModalPanComp;
+    const BiquadBP slapBP   = makeBandpass(kKickSlapHz, 0.8, sr);
+    // Felt stiffens as it is crushed: the slap grows faster than the stroke.
+    const double   slapAmp  = kKickSlapLevel * (double)st->velAmp * (double)st->velAmp;
+
+    BiquadBP residBP[DrumKitState::kResidualBands];
+    double   residGain[DrumKitState::kResidualBands], residTau[DrumKitState::kResidualBands];
+    const int nr = setupResidual(st, spec.f0, bodyEnergy, spec.t60, (double)kKickDampTilt, residBP, residGain, residTau);
+    const double residScale = kKickBodyLevel * kOutScale * (double)level;
+    const double contactSec = (double)st->strikeLen / sr;
+
+    float ex[kModalSubBlock], bL[kModalSubBlock], bR[kModalSubBlock];
+    double t = (double)st->agePos / sr;
+
+    for (uint32_t base = 0; base < count; base += kModalSubBlock) {
+        const int n = (int)std::min<uint32_t>(kModalSubBlock, count - base);
+        const double tMid = ((double)st->agePos + 0.5 * n) / sr;
+        st->bank.setFundamental((float)(spec.f0 * (1.0 + bend * std::exp(-tMid / bendTau))));
+
+        renderStrike(st, ex, n);
+        st->bank.processBlock(ex, bL, bR, n);
+
+        for (int i = 0; i < n; ++i) {
+            t = (double)st->agePos / sr;
+            double slap = 0.0;
+            if (t < 8.0 * kKickSlapTau) {
+                slap = biquadTick(slapBP, lcgBipolar(st->rng), st->nz1, st->nz2)
+                     * std::exp(-t / kKickSlapTau) * slapAmp;
+            }
+            const float hit = (float)(slap * level * kOutScale
+                                      + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
+            outL[base + i] = bL[i] * bodyGain + hit;
+            outR[base + i] = bR[i] * bodyGain + hit;
+            st->agePos++;
+        }
+    }
+
+    if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(kModalSilence)) { st->playing = false; }
+}
+
 // ---- Hand drums: congas, bongos, timbales ----
 //
 // Single-headed drums open at the bottom (see fillSingleHeadModes): the head's own modes, the
@@ -1068,6 +1149,10 @@ static constexpr double kRideDome        = 0.06;
 static constexpr double kRideLonger      = 0.7;     // times the crash loss factor
 static constexpr double kRideBowRadius   = 0.62;
 static constexpr double kRideBellRadius  = 0.12;
+// Resonators per cymbal: every mode in the lower half of the budget is kept, the rest sampled
+// (see Cymbal::Config::maxModes). CPU cost goes with the budget; 512 was chosen by ear against
+// the bank's full 1024 (about half the cost).
+static constexpr int    kCymbalModeBudget = 512;
 static constexpr double kHatLoss         = 0.0003;
 static constexpr double kHatOpenMaxT60   = 4.0;
 static constexpr double kHatHalfMaxT60   = 1.5;
@@ -1076,7 +1161,7 @@ static constexpr double kHatOpenGap      = 50.0;    // thicknesses: never touche
 static constexpr double kHatStrikeRadius = 0.7;     // stick tip on the top cymbal's bow
 static constexpr double kHatChokeTau     = 0.006;   // ~6 ms fast-release when a newer hat chokes us
 // Output levels, set by ear so full-velocity strokes peak just under full scale.
-static constexpr double kCrashLevel      = 1.2;
+static constexpr double kCrashLevel      = 0.85;
 static constexpr double kRideLevel       = 0.7;
 static constexpr double kTipTrim         = 0.35;    // a tip stroke's sharper transient peaks higher
 static constexpr double kHatLevel        = 0.55;
@@ -1100,14 +1185,19 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         c.lossFactor   = kHatLoss;
         c.strikeRadius = kHatStrikeRadius;
         c.seed         = 37;
+        c.maxModes     = kCymbalModeBudget;
         const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
         if (drum == DrumHatOpen)      { c.hatGap = kHatOpenGap;                  c.maxT60 = kHatOpenMaxT60; }
         else if (drum == DrumHatHalf) { c.hatGap = 0.05 + 1.2 * (1.0 - sizzle); c.maxT60 = kHatHalfMaxT60; }
         else                          { c.hatGap = 0.0;                          c.maxT60 = kHatClosedMaxT60; }
-        softSec = 0.0003;
-        hardSec = 0.0001;
+        // Stick tip on bronze: a brief, stiff (Hertzian) contact. Hertz puts its length at
+        // velocity^(-1/5), so a stroke 10x softer stays on only ~1.6x longer: soft hats are
+        // quieter but nearly as bright, not dull (lengths set by ear).
+        softSec = 0.00008;
+        hardSec = 0.00005;
         return;
     }
+    c.maxModes = kCymbalModeBudget;
     const double thick = mapExp(module->getParamValue(DrumKitParamItemCrashThin), 1.2, 0.6);
     const double loss  = mapExp(module->getParamValue(DrumKitParamItemCrashDecay), 0.0006, 0.00009);
     c.hat    = false;
@@ -1119,8 +1209,8 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         c.lossFactor   = loss * kRideLonger;
         c.strikeRadius = (drum == DrumRideBell) ? kRideBellRadius : kRideBowRadius;
         c.seed         = 51;
-        softSec        = 0.0002;
-        hardSec        = 0.00008;
+        softSec        = 0.00008;   // tip on bronze: Hertzian, soft ~1.6x the hard
+        hardSec        = 0.00005;
         return;
     }
     const bool   two    = (drum == DrumCrash2);
@@ -1132,8 +1222,10 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
     c.lossFactor   = loss;
     c.strikeRadius = 0.95 + (0.6 - 0.95) * stroke;
     c.seed         = two ? 23 : 11;
-    softSec        = 0.0006  + (0.00015 - 0.0006)  * stroke;
-    hardSec        = 0.00035 + (0.00008 - 0.00035) * stroke;
+    // Shoulder on the edge (stroke 0) through tip on the bow (1). Hertzian: a soft stroke stays on
+    // ~1.6x as long as a hard one, not several times, so soft crashes are quieter, not muffled.
+    softSec        = 0.00016 + (0.00008 - 0.00016) * stroke;
+    hardSec        = 0.00010 + (0.00005 - 0.00010) * stroke;
 }
 
 static void strikeCymbal(DrumKitState* st, Module* module) {
@@ -1258,7 +1350,6 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
     float* outL = module->output.first->data;
     float* outR = module->output.second->data;
 
-    const double sr    = st->sampleRate;
     const float  level = module->getParamValue(DrumKitParamItemLevel);
 
     // Begin a strike. The assigned drum and velocity were latched in the MIDI
@@ -1297,41 +1388,7 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
     const bool isTom   = (st->drum == DrumTomLow || st->drum == DrumTomMid || st->drum == DrumTomHigh);
 
     if (st->playing && isKick) {
-        const KickParams kp = kickParamsFor(st->drum);
-        const double twoPi = 2.0 * M_PI;
-
-        for (uint32_t i = 0; i < count; ++i) {
-            const double t = (double)st->agePos / sr;   // seconds since strike
-
-            // Exponential pitch drop: f(t) = fEnd + (fStart - fEnd) e^{-t/tau}.
-            const double f = kp.endFreq + (kp.startFreq - kp.endFreq) * std::exp(-t / kp.pitchTau);
-
-            // Amplitude: short linear attack into an exponential decay.
-            const double atk = std::min(1.0, t / kKickAttackSec);
-            const double amp = atk * std::exp(-t / kp.ampDecay);
-
-            // Sine body at the swept frequency.
-            st->phase += twoPi * f / sr;
-            if (st->phase >= twoPi) { st->phase -= twoPi; }
-            const double body = std::sin(st->phase) * amp;
-
-            // Beater click: a fast-decaying noise transient at the very start.
-            double click = 0.0;
-            if (t < 6.0 * kp.clickTau) {
-                click = (double)kp.clickLevel * std::exp(-t / kp.clickTau) * lcgBipolar(st->rng);
-            }
-
-            const float s = (float)((body + click) * st->velAmp * level * kOutScale);
-            outL[i] = s;
-            outR[i] = s;
-
-            st->agePos++;
-
-            // Retire the voice once the tail is inaudible so the voice can free.
-            if (amp < 1.0e-4 && t > 6.0 * kp.clickTau) {
-                st->playing = false;
-            }
-        }
+        renderKick(st, level, outL, outR, count);
     } else if (st->playing && isSnare) {
         renderSnare(st, module, level, outL, outR, count);
     } else if (st->playing && isTom) {

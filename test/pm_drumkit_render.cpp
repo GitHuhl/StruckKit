@@ -14,6 +14,8 @@
 #include "pm_params.h"
 
 #include <algorithm>
+#include <chrono>
+#include <complex>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -119,7 +121,7 @@ static void bands(const Stereo& s, double t0, double len, double out[5]) {
 // The few strongest spectral peaks below 2 kHz over [t0, t0+len).
 static std::string peaks(const Stereo& s, double t0, double len) {
    std::vector<std::pair<double, double>> spec;
-   for (double f = 60.0; f < 2000.0; f += 2.0) spec.push_back({ f, tone(s, f, t0, len) });
+   for (double f = 30.0; f < 2000.0; f += 1.0) spec.push_back({ f, tone(s, f, t0, len) });
    std::vector<std::pair<double, double>> pk;
    for (size_t i = 1; i + 1 < spec.size(); ++i)
       if (spec[i].second > spec[i - 1].second && spec[i].second >= spec[i + 1].second)
@@ -209,6 +211,48 @@ static void reportPerc(const char* name, uint8_t note, uint16_t vel, const Param
 
 // Cymbals: peak, then per time window the level, spectral centroid and share above 6 kHz — a
 // crash's bloom shows as the centroid and the >6k share climbing after the hit.
+// In-place radix-2 FFT (n a power of two).
+static void fft(std::vector<std::complex<double>>& a) {
+   const size_t n = a.size();
+   for (size_t i = 1, j = 0; i < n; ++i) {
+      size_t bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) std::swap(a[i], a[j]);
+   }
+   for (size_t len = 2; len <= n; len <<= 1) {
+      const std::complex<double> w = std::polar(1.0, -2.0 * M_PI / (double)len);
+      for (size_t i = 0; i < n; i += len) {
+         std::complex<double> u = 1.0;
+         for (size_t k = 0; k < len / 2; ++k) {
+            const std::complex<double> x = a[i + k], y = a[i + k + len / 2] * u;
+            a[i + k] = x + y; a[i + k + len / 2] = x - y; u *= w;
+         }
+      }
+   }
+}
+
+// Spectral centroid and share of power above 6 kHz over 100 Hz .. 18 kHz, summing every FFT bin
+// of a Hann-windowed stretch (point samples would miss a cymbal's sparse high partials).
+static void spectrumStats(const Stereo& s, double t0, double len, double& centroid, double& above6k) {
+   const size_t i0 = (size_t)(t0 * kSR), n = (size_t)(len * kSR);
+   size_t N = 1;
+   while (N < n) N <<= 1;
+   std::vector<std::complex<double>> a(N, 0.0);
+   for (size_t i = 0; i < n && i0 + i < s.L.size(); ++i)
+      a[i] = mid(s, i0 + i) * (0.5 - 0.5 * std::cos(2.0 * M_PI * (double)i / (double)n));
+   fft(a);
+   double tot = 0.0, cen = 0.0, hi = 0.0;
+   for (size_t k = 1; k < N / 2; ++k) {
+      const double f = (double)k * kSR / (double)N;
+      if (f < 100.0 || f >= 18000.0) continue;
+      const double pw = std::norm(a[k]);
+      tot += pw; cen += pw * f; if (f > 6000.0) hi += pw;
+   }
+   centroid = tot > 0.0 ? cen / tot : 0.0;
+   above6k  = tot > 0.0 ? 100.0 * hi / tot : 0.0;
+}
+
 static void reportCymbal(const char* name, uint8_t note, uint16_t vel, const Params& p) {
    const Stereo s = render({ { 0.0, note, vel } }, 3.0, p);
    double peak = 0.0;
@@ -217,20 +261,49 @@ static void reportCymbal(const char* name, uint8_t note, uint16_t vel, const Par
    static const double win[][2] = { { 0, .01 }, { .01, .05 }, { .05, .15 }, { .15, .4 }, { .4, 1 }, { 1, 2 } };
    std::printf("  %-26s", "");
    for (const auto& w : win) {
-      double tot = 0.0, cen = 0.0, hi = 0.0;
-      for (double f = 100.0; f < 18000.0; f *= 1.06) {
-         const double pw = tone(s, f, w[0], w[1] - w[0]) * f;
-         tot += pw; cen += pw * f; if (f > 6000.0) hi += pw;
-      }
+      double cen, hi;
+      spectrumStats(s, w[0], w[1] - w[0], cen, hi);
       std::printf(" [%3.0f-%4.0fms %4.0fdB %5.0fHz %2.0f%%]", 1000 * w[0], 1000 * w[1],
-                  db(rms(s, w[0], w[1] - w[0])), tot > 0 ? cen / tot : 0.0, tot > 0 ? 100 * hi / tot : 0.0);
+                  db(rms(s, w[0], w[1] - w[0])), cen, hi);
    }
    std::printf("\n");
+}
+
+// CPU cost: render `n` notes one second apart (each rings out fully) back to back and report the time per
+// second of audio as a percentage of one core (best of 3 runs, to dodge scheduler noise).
+static void reportCost(const char* name, uint8_t note) {
+   const int n = 20;
+   std::vector<Hit> hits;
+   for (int i = 0; i < n; ++i) hits.push_back({ (double)i, note, 0xFFFF });
+   double best = 1e9;
+   for (int r = 0; r < 3; ++r) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const Stereo s = render(hits, (double)n, {});
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      best = std::min(best, sec);
+      (void)s;
+   }
+   std::printf("  %-22s %.3f%% of one core at one hit per second\n", name, 100.0 * best / (double)n);
 }
 
 int main(int argc, char** argv) {
    const std::string outDir = (argc > 1) ? argv[1] : "";
    const uint8_t E = 64, F = 65;
+
+   std::printf("Cost (48 kHz, %u-sample blocks, includes voice-manager overhead):\n", kN);
+   reportCost("kick", 60);
+   reportCost("snare", E);
+   reportCost("rimshot", F);
+   reportCost("rack tom", 69);
+   reportCost("hat closed", 70);
+   reportCost("hat half", 68);
+   reportCost("hat open", 66);
+   reportCost("crash", 61);
+
+   std::printf("Kick:\n");
+   reportTom("kick 22\", vel 1.0", 60, 0xFFFF, {});
+   reportTom("kick 22\", vel 0.4", 60, 0x6600, {});
+   reportTom("kick 2 20\", vel 1.0", 62, 0xFFFF, {});
 
    std::printf("Snare:\n");
    report("default, vel 1.0", E, 0xFFFF, {});
@@ -338,6 +411,14 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 24; ++i) { seq.push_back({ t, E, (uint16_t)(0x3000 + i * 0x0700) }); t += 0.045; }
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
+
+      // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.
+      std::vector<Hit> kseq;
+      double kt = 0.0;
+      for (uint8_t note : { (uint8_t)60, (uint8_t)62 })
+         for (uint16_t v : { (uint16_t)0xFFFF, (uint16_t)0x9000, (uint16_t)0x4000 }) { kseq.push_back({ kt, note, v }); kt += 0.8; }
+      for (int i = 0; i < 8; ++i) { kseq.push_back({ kt, 60, (uint16_t)(i % 2 ? 0xC000 : 0xFFFF) }); kt += 0.45; }
+      writeWav(outDir + "/kick_study.wav", render(kseq, kt + 1.0, {}));
 
       auto backbeat = [&](const Params& p, const std::string& file) {
          std::vector<Hit> b;

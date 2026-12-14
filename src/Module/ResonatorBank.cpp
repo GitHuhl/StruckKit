@@ -12,6 +12,7 @@ constexpr double kLn1000        = 6.907755278982137;
 constexpr double kNyquistMargin = 0.98;
 constexpr double kMaxPoleRadius = 0.9999995;
 constexpr float  kDenormalFloor = 1e-20f;
+constexpr float  kPulseWake     = 8.0f;
 }
 
 void ResonatorBank::setSampleRate(double sr) {
@@ -24,6 +25,15 @@ void ResonatorBank::setSampleRate(double sr) {
 void ResonatorBank::reset() {
     std::fill_n(mY1, kMaxModes, 0.0f);
     std::fill_n(mY2, kMaxModes, 0.0f);
+    std::fill_n(mAwake, kMaxGroups, false);
+    mWakeLevel = 0.0f;
+    mPeakHold  = 0.0f;
+}
+
+int ResonatorBank::awakeGroups() const {
+    int k = 0;
+    for (int g = 0; g < mPadded / kLanes; ++g) k += mAwake[g] ? 1 : 0;
+    return k;
 }
 
 void ResonatorBank::computeCoefficients(int i) {
@@ -61,6 +71,20 @@ void ResonatorBank::setModes(const Mode* modes, int count) {
     }
     mCount  = count;
     mPadded = padded;
+    for (int g = 0; g < padded / kLanes; ++g) {
+        float m1 = 0.0f, m2 = 0.0f, su = 0.0f;
+        for (int l = 0; l < kLanes; ++l) {
+            const int i = g * kLanes + l;
+            m1 = std::max(m1, std::fabs(mG1[i]));
+            m2 = std::max(m2, std::fabs(mG2[i]));
+            const float r2 = -mA2[i];   // pole radius squared
+            if (r2 > 0.0f) su = std::max(su, std::fabs(mG2[i]) / std::sqrt(std::max(1e-9f, 1.0f - r2)));
+        }
+        mGroupG1[g] = m1;
+        mGroupG2[g] = m2;
+        mGroupSustain[g] = su;
+        mAwake[g]   = true;   // new coefficients: let the next check decide
+    }
 }
 
 void ResonatorBank::applyLoss(float gain) {
@@ -74,12 +98,34 @@ void ResonatorBank::applyLoss(float gain) {
 
 void ResonatorBank::process(const float* in1, const float* in2, float* outL, float* outR, float* aux, int n) {
     const int groups = mPadded / kLanes;
+
+    // Wake any sleeping group this block's input would drive to an audible level: a stroke (a pulse
+    // a few samples long, worth up to kPulseWake samples of its peak) on either input, or steady
+    // noise on input 2, which a resonator integrates to about rms * g / sqrt(1 - r^2).
+    float peak1 = 0.0f, peak2 = 0.0f, ms2 = 0.0f;
+    for (int s = 0; s < n; ++s) {
+        if (in1) peak1 = std::max(peak1, std::fabs(in1[s]));
+        if (in2) { peak2 = std::max(peak2, std::fabs(in2[s])); ms2 += in2[s] * in2[s]; }
+    }
+    const float rms2 = (n > 0) ? std::sqrt(ms2 / (float)n) : 0.0f;
+    for (int g = 0; g < groups; ++g) {
+        if (mAwake[g]) continue;
+        const float pulse  = kPulseWake * std::max(mGroupG1[g] * peak1, mGroupG2[g] * peak2);
+        const float steady = mGroupSustain[g] * rms2;
+        if (std::max(pulse, steady) > 2.0f * mWakeLevel) mAwake[g] = true;   // hysteresis
+    }
+
+    // The awake groups, as a list, so the hot loop stays a plain loop over lanes.
+    int awake[kMaxGroups];
+    int na = 0;
+    for (int g = 0; g < groups; ++g) if (mAwake[g]) awake[na++] = g;
+
     for (int s = 0; s < n; ++s) {
         const float x1 = in1 ? in1[s] : 0.0f;
         const float x2 = in2 ? in2[s] : 0.0f;
         float accL[kLanes] = {}, accR[kLanes] = {}, accA[kLanes] = {};
-        for (int gi = 0; gi < groups; ++gi) {
-            const int base = gi * kLanes;
+        for (int ai = 0; ai < na; ++ai) {
+            const int base = awake[ai] * kLanes;
             for (int l = 0; l < kLanes; ++l) {
                 const int i = base + l;
                 const float y = mG1[i] * x1 + mG2[i] * x2 + mA1[i] * mY1[i] + mA2[i] * mY2[i];
@@ -96,14 +142,33 @@ void ResonatorBank::process(const float* in1, const float* in2, float* outL, flo
         outR[s] = R;
         if (aux) aux[s] = A;
     }
-    // Flush denormals every ~256 samples rather than every call: callers that run the bank one
-    // sample at a time (contact feedback) would otherwise pay for a second full pass per sample.
+    // Every ~256 samples: flush denormals, and put to sleep the groups that have decayed far below
+    // the loudest mode. Not every call: callers that run the bank one sample at a time (contact
+    // feedback) would otherwise pay for a second full pass per sample.
     mSinceFlush += n;
     if (mSinceFlush >= 256) {
         mSinceFlush = 0;
-        for (int i = 0; i < mPadded; ++i) {
-            if (std::fabs(mY1[i]) < kDenormalFloor) mY1[i] = 0.0f;
-            if (std::fabs(mY2[i]) < kDenormalFloor) mY2[i] = 0.0f;
+        float loudest = 0.0f;
+        for (int ai = 0; ai < na; ++ai) {
+            const int base = awake[ai] * kLanes;
+            for (int i = base; i < base + kLanes; ++i) {
+                if (std::fabs(mY1[i]) < kDenormalFloor) mY1[i] = 0.0f;
+                if (std::fabs(mY2[i]) < kDenormalFloor) mY2[i] = 0.0f;
+                loudest = std::max(loudest, std::max(std::fabs(mY1[i]), std::fabs(mY2[i])));
+            }
+        }
+        mPeakHold  = std::max(mPeakHold, loudest);
+        mWakeLevel = mSleepRel * mPeakHold;
+        if (mSleepRel > 0.0f) {
+            for (int ai = 0; ai < na; ++ai) {
+                const int base = awake[ai] * kLanes;
+                float m = 0.0f;
+                for (int i = base; i < base + kLanes; ++i) m = std::max(m, std::max(std::fabs(mY1[i]), std::fabs(mY2[i])));
+                if (m < mWakeLevel) {
+                    mAwake[awake[ai]] = false;
+                    for (int i = base; i < base + kLanes; ++i) mY1[i] = mY2[i] = 0.0f;
+                }
+            }
         }
     }
 }

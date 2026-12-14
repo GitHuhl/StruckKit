@@ -50,6 +50,9 @@ public:
         double hatGap        = 1.0;     // hats: rim-to-bottom-cymbal gap, in thicknesses (< 0 never
                                         // used; large = open, ~0 = closed, small = half-open)
         uint32_t seed        = 1;       // per-instrument imperfections (mode splitting, orientation)
+        int      maxModes    = 0;       // resonator budget (0 or > the bank's = the bank's maximum).
+                                        // Every mode below half the budget is kept; above, every
+                                        // k-th stands in for its neighbours. CPU cost ~ budget.
 
         bool operator==(const Config& o) const;
     };
@@ -71,6 +74,8 @@ public:
     double lowestFrequency() const { return mLowest; }
     double nonlinearity() const { return mN; }
     double frontHz() const;
+    int    awakeGroups() const { return mBank.awakeGroups(); }
+    double forcePower() const { return mForcePower; }
 
 private:
     void rebuild();
@@ -96,7 +101,7 @@ private:
     double  mForcePower = 0.0;   // forcing-noise variance carrying the drained energy back in
     std::vector<float>  mModeFreq;   // per resonator, in frequency order
     std::vector<double> mCumIn2;     // running sum of input-2 gain^2 in that order
-    double  mHp = 0.0, mHpPrevIn = 0.0, mLp1 = 0.0, mLp2 = 0.0;   // forcing-noise filters
+    double  mHp = 0.0, mHpPrevIn = 0.0, mHpB = 0.0, mHpPrevInB = 0.0, mLp1 = 0.0, mLp2 = 0.0;   // forcing-noise filters
     uint32_t mRng = 0x0C1A5Bu;
 };
 

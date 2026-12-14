@@ -50,8 +50,13 @@ public:
     // body while a nonlinearity moves its energy elsewhere; cheap enough to call every sub-block.
     void applyLoss(float gain);
 
-    // Either input may be null (no drive). aux may be null.
-    void process(const float* in1, const float* in2, float* outL, float* outR, float* aux, int n);
+    // Either input may be null (no drive). aux may be null. With hiL / hiR given, the modes from
+    // the split index up (see setSplit) are summed there instead of into outL / outR.
+    void process(const float* in1, const float* in2, float* outL, float* outR, float* aux, int n,
+                 float* hiL = nullptr, float* hiR = nullptr);
+
+    // First mode of the "high" output region; rounded up to a whole group of kLanes.
+    void setSplit(int index) { mSplitGroup = (index + kLanes - 1) / kLanes; }
 
     // Sum over modes of y[n-1]^2 + y[n-2]^2: twice the mean squared amplitude of a freely ringing
     // mode, so a proxy for the bank's vibrational energy in the units its input gains use (an
@@ -89,6 +94,7 @@ private:
     float  mGroupG2[kMaxGroups] = {};
     float  mGroupSustain[kMaxGroups] = {};   // largest |g2| / sqrt(1 - r^2): steady level per unit noise rms
     float  mSleepRel  = 0.0f;
+    int    mSplitGroup = kMaxGroups;
     float  mWakeLevel = 0.0f;           // absolute amplitude below which a group may sleep
     float  mPeakHold  = 0.0f;           // loudest mode amplitude since reset()
 

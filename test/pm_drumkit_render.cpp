@@ -255,6 +255,10 @@ int main(int argc, char** argv) {
    reportCost("snare", E);
    reportCost("rimshot", F);
    reportCost("rack tom", 69);
+   reportCost("hat closed", 70);
+   reportCost("hat half", 68);
+   reportCost("hat open", 66);
+   reportCost("crash", 61);
 
    std::printf("Kick:\n");
    reportTom("kick 22\", vel 1.0", 60, 0xFFFF, {});

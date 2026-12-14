@@ -120,7 +120,7 @@ static void bands(const Stereo& s, double t0, double len, double out[5]) {
 // The few strongest spectral peaks below 2 kHz over [t0, t0+len).
 static std::string peaks(const Stereo& s, double t0, double len) {
    std::vector<std::pair<double, double>> spec;
-   for (double f = 60.0; f < 2000.0; f += 2.0) spec.push_back({ f, tone(s, f, t0, len) });
+   for (double f = 30.0; f < 2000.0; f += 1.0) spec.push_back({ f, tone(s, f, t0, len) });
    std::vector<std::pair<double, double>> pk;
    for (size_t i = 1; i + 1 < spec.size(); ++i)
       if (spec[i].second > spec[i - 1].second && spec[i].second >= spec[i + 1].second)
@@ -251,9 +251,15 @@ int main(int argc, char** argv) {
    const uint8_t E = 64, F = 65;
 
    std::printf("Cost (48 kHz, %u-sample blocks, includes voice-manager overhead):\n", kN);
+   reportCost("kick", 60);
    reportCost("snare", E);
    reportCost("rimshot", F);
    reportCost("rack tom", 69);
+
+   std::printf("Kick:\n");
+   reportTom("kick 22\", vel 1.0", 60, 0xFFFF, {});
+   reportTom("kick 22\", vel 0.4", 60, 0x6600, {});
+   reportTom("kick 2 20\", vel 1.0", 62, 0xFFFF, {});
 
    std::printf("Snare:\n");
    report("default, vel 1.0", E, 0xFFFF, {});

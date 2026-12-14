@@ -41,6 +41,9 @@ constexpr double kRimSmoothSec = 0.004;
 constexpr double kFrontStartHz = 900.0;
 constexpr double kFrontRise    = 2.2;     // octaves/s per unit N
 constexpr double kFrontFall    = 3.0;     // octaves/s, the front relaxing once forcing fades
+// The cascade moves energy UP: what it drains re-enters only in the band from kCascadeSpanOct
+// below the front up to the front, not back into the struck low modes it came from (set by ear).
+constexpr double kCascadeSpanOct = 3.0;
 constexpr double kDrainRate    = 0.3;    // 1/s per unit N: how fast the nonlinearity moves energy
 
 // Hi-hat contact: drain rate per thickness of mean penetration (1/s), and the share of what it
@@ -81,7 +84,7 @@ void Cymbal::reset() {
     mBank.reset();
     mStrikePos = -1;
     mRimPow = 0.0; mN = 0.0; mFront = std::log2(kFrontStartHz); mForcePower = 0.0;
-    mHp = mLp1 = mLp2 = mHpPrevIn = 0.0;
+    mHp = mLp1 = mLp2 = mHpPrevIn = mHpB = mHpPrevInB = 0.0;
 }
 
 double Cymbal::frontHz() const { return std::exp2(mFront); }
@@ -290,13 +293,17 @@ void Cymbal::processSubBlock(float* outL, float* outR, int len) {
     // its front. A hat's chatter is broadband.
     const double sigma = std::sqrt(mForcePower);
     const double gLp = 1.0 - std::exp(-2.0 * M_PI * (hat ? kMaxFreq : std::exp2(mFront)) / fs);
-    const double gHp = std::exp(-2.0 * M_PI * 300.0 / fs);
+    const double hpHz = hat ? 300.0 : std::max(300.0, std::exp2(mFront - kCascadeSpanOct));
+    const double gHp = std::exp(-2.0 * M_PI * hpHz / fs);
     for (int i = 0; i < len; ++i) {
         mRng = mRng * 1664525u + 1013904223u;
         const double w = (double)((int32_t)(mRng >> 8) - 8388608) / 8388608.0;
-        const double hp = gHp * (mHp + w - mHpPrevIn);   // one-pole high-pass
-        mHpPrevIn = w;
-        mHp = hp;
+        const double hp1 = gHp * (mHp + w - mHpPrevIn);       // two one-pole high-passes: the
+        mHpPrevIn = w;                                         // re-entry band's floor has to be
+        mHp = hp1;                                             // steep, or the drained energy
+        const double hp = gHp * (mHpB + hp1 - mHpPrevInB);     // leaks back into the low modes
+        mHpPrevInB = hp1;
+        mHpB = hp;
         mLp1 += gLp * (hp - mLp1);
         mLp2 += gLp * (mLp1 - mLp2);
         force[i] = (float)(sigma * mLp2);
@@ -337,10 +344,13 @@ void Cymbal::processSubBlock(float* outL, float* outR, int len) {
 double Cymbal::in2BelowFront() const {
     if (mModeFreq.empty()) return 0.0;
     const float fc = (float)std::exp2(mFront);
-    const auto it = std::upper_bound(mModeFreq.begin(), mModeFreq.end(), fc);
+    const float flo = (float)std::max(300.0, std::exp2(mFront - kCascadeSpanOct));
     // Modes are in frequency order up to the +-split of each pair, close enough for a sum.
-    const size_t k = (size_t)(it - mModeFreq.begin());
-    return (k == 0) ? 0.0 : mCumIn2[k - 1];
+    const size_t k  = (size_t)(std::upper_bound(mModeFreq.begin(), mModeFreq.end(), fc) - mModeFreq.begin());
+    const size_t k0 = (size_t)(std::upper_bound(mModeFreq.begin(), mModeFreq.end(), flo) - mModeFreq.begin());
+    const double hi = (k == 0) ? 0.0 : mCumIn2[k - 1];
+    const double lo = (k0 == 0) ? 0.0 : mCumIn2[k0 - 1];
+    return std::max(0.0, hi - lo);
 }
 
 bool Cymbal::isQuiet() const {

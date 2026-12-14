@@ -99,7 +99,7 @@ private:
     double  mForcePower = 0.0;   // forcing-noise variance carrying the drained energy back in
     std::vector<float>  mModeFreq;   // per resonator, in frequency order
     std::vector<double> mCumIn2;     // running sum of input-2 gain^2 in that order
-    double  mHp = 0.0, mHpPrevIn = 0.0, mLp1 = 0.0, mLp2 = 0.0;   // forcing-noise filters
+    double  mHp = 0.0, mHpPrevIn = 0.0, mHpB = 0.0, mHpPrevInB = 0.0, mLp1 = 0.0, mLp2 = 0.0;   // forcing-noise filters
     uint32_t mRng = 0x0C1A5Bu;
 };
 

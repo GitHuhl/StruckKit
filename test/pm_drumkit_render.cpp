@@ -362,6 +362,14 @@ int main(int argc, char** argv) {
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
 
+      // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.
+      std::vector<Hit> kseq;
+      double kt = 0.0;
+      for (uint8_t note : { (uint8_t)60, (uint8_t)62 })
+         for (uint16_t v : { (uint16_t)0xFFFF, (uint16_t)0x9000, (uint16_t)0x4000 }) { kseq.push_back({ kt, note, v }); kt += 0.8; }
+      for (int i = 0; i < 8; ++i) { kseq.push_back({ kt, 60, (uint16_t)(i % 2 ? 0xC000 : 0xFFFF) }); kt += 0.45; }
+      writeWav(outDir + "/kick_study.wav", render(kseq, kt + 1.0, {}));
+
       auto backbeat = [&](const Params& p, const std::string& file) {
          std::vector<Hit> b;
          for (int i = 0; i < 4; ++i) b.push_back({ 0.5 * i, E, 0xD000 });

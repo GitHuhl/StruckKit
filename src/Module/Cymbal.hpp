@@ -74,6 +74,8 @@ public:
     double lowestFrequency() const { return mLowest; }
     double nonlinearity() const { return mN; }
     double frontHz() const;
+    int    awakeGroups() const { return mBank.awakeGroups(); }
+    double forcePower() const { return mForcePower; }
 
 private:
     void rebuild();

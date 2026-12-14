@@ -1149,12 +1149,10 @@ static constexpr double kRideDome        = 0.06;
 static constexpr double kRideLonger      = 0.7;     // times the crash loss factor
 static constexpr double kRideBowRadius   = 0.62;
 static constexpr double kRideBellRadius  = 0.12;
-// Resonators per hat. A hat is small and short-lived and its sound is mostly the dense top; the
-// budget keeps every mode below about 1 kHz and samples the rest (see Cymbal::Config::maxModes).
-#ifndef SK_HAT_MODE_BUDGET
-#define SK_HAT_MODE_BUDGET 1024
-#endif
-static constexpr int    kHatModeBudget   = SK_HAT_MODE_BUDGET;
+// Resonators per cymbal: every mode in the lower half of the budget is kept, the rest sampled
+// (see Cymbal::Config::maxModes). CPU cost goes with the budget; 512 was chosen by ear against
+// the bank's full 1024 (about half the cost).
+static constexpr int    kCymbalModeBudget = 512;
 static constexpr double kHatLoss         = 0.0003;
 static constexpr double kHatOpenMaxT60   = 4.0;
 static constexpr double kHatHalfMaxT60   = 1.5;
@@ -1187,7 +1185,7 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         c.lossFactor   = kHatLoss;
         c.strikeRadius = kHatStrikeRadius;
         c.seed         = 37;
-        c.maxModes     = kHatModeBudget;
+        c.maxModes     = kCymbalModeBudget;
         const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
         if (drum == DrumHatOpen)      { c.hatGap = kHatOpenGap;                  c.maxT60 = kHatOpenMaxT60; }
         else if (drum == DrumHatHalf) { c.hatGap = 0.05 + 1.2 * (1.0 - sizzle); c.maxT60 = kHatHalfMaxT60; }
@@ -1199,6 +1197,7 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
         hardSec = 0.00005;
         return;
     }
+    c.maxModes = kCymbalModeBudget;
     const double thick = mapExp(module->getParamValue(DrumKitParamItemCrashThin), 1.2, 0.6);
     const double loss  = mapExp(module->getParamValue(DrumKitParamItemCrashDecay), 0.0006, 0.00009);
     c.hat    = false;

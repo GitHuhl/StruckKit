@@ -1339,7 +1339,6 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
     float* outL = module->output.first->data;
     float* outR = module->output.second->data;
 
-    const double sr    = st->sampleRate;
     const float  level = module->getParamValue(DrumKitParamItemLevel);
 
     // Begin a strike. The assigned drum and velocity were latched in the MIDI

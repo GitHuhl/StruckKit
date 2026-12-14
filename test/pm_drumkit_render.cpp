@@ -14,6 +14,7 @@
 #include "pm_params.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -228,9 +229,31 @@ static void reportCymbal(const char* name, uint8_t note, uint16_t vel, const Par
    std::printf("\n");
 }
 
+// CPU cost: render `n` notes one second apart (each rings out fully) back to back and report the time per
+// second of audio as a percentage of one core (best of 3 runs, to dodge scheduler noise).
+static void reportCost(const char* name, uint8_t note) {
+   const int n = 20;
+   std::vector<Hit> hits;
+   for (int i = 0; i < n; ++i) hits.push_back({ (double)i, note, 0xFFFF });
+   double best = 1e9;
+   for (int r = 0; r < 3; ++r) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const Stereo s = render(hits, (double)n, {});
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      best = std::min(best, sec);
+      (void)s;
+   }
+   std::printf("  %-22s %.3f%% of one core at one hit per second\n", name, 100.0 * best / (double)n);
+}
+
 int main(int argc, char** argv) {
    const std::string outDir = (argc > 1) ? argv[1] : "";
    const uint8_t E = 64, F = 65;
+
+   std::printf("Cost (48 kHz, %u-sample blocks, includes voice-manager overhead):\n", kN);
+   reportCost("snare", E);
+   reportCost("rimshot", F);
+   reportCost("rack tom", 69);
 
    std::printf("Snare:\n");
    report("default, vel 1.0", E, 0xFFFF, {});

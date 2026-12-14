@@ -59,6 +59,15 @@ public:
     double energy() const;
 
     int  modeCount() const { return mCount; }
+    // Groups of kLanes modes currently being computed (the rest have decayed asleep).
+    int  awakeGroups() const;
+
+    // A group of kLanes modes falls asleep (is skipped) once every mode in it has decayed below
+    // `relative` times the loudest any mode has been since reset() (a held peak: what matters is how
+    // far under the hit a mode is, not under whatever is still ringing), and wakes as soon as
+    // either input would drive one of its modes to twice that. 0 disables sleeping. Checked every
+    // ~256 samples.
+    void setSleepThreshold(float relative) { mSleepRel = relative; }
     bool isSilent(float threshold) const;
 
 private:
@@ -73,6 +82,15 @@ private:
     alignas(32) float mAux[kMaxModes] = {};
     alignas(32) float mY1[kMaxModes]  = {};
     alignas(32) float mY2[kMaxModes]  = {};
+
+    static constexpr int kMaxGroups = kMaxModes / kLanes;
+    bool   mAwake[kMaxGroups] = {};
+    float  mGroupG1[kMaxGroups] = {};   // largest |input gain| in the group, per input
+    float  mGroupG2[kMaxGroups] = {};
+    float  mGroupSustain[kMaxGroups] = {};   // largest |g2| / sqrt(1 - r^2): steady level per unit noise rms
+    float  mSleepRel  = 0.0f;
+    float  mWakeLevel = 0.0f;           // absolute amplitude below which a group may sleep
+    float  mPeakHold  = 0.0f;           // loudest mode amplitude since reset()
 
     Mode   mModes[kMaxModes] = {};
     double mSampleRate = 48000.0;

@@ -31,6 +31,9 @@ constexpr double kMicAngle     = 0.35;    // rad either side of the strike line,
 constexpr double kRimAngle     = 1.9;     // rad: where the cascade / contact watches the rim
 constexpr double kMaxFreq      = 18000.0;
 constexpr int    kSubBlock     = 32;
+// Decayed modes stop being computed: a group of modes sleeps once it is this far below the loudest
+// (about -70 dB). High modes die first (T60 ~ 1/f), so a ringing cymbal sheds its top as it fades.
+constexpr float  kModeSleep    = 3.0e-4f;
 
 // Cascade. N = (rim swing / thickness)^2 with the swing in mm; kDispPerMm converts the bank's rim
 // observation to mm (set by ear so a full-velocity edge crash on a 20" x 0.85 mm cymbal blooms
@@ -219,6 +222,7 @@ void Cymbal::rebuild() {
         }
     }
     mBank.setModes(modes.data(), (int)modes.size());
+    mBank.setSleepThreshold(kModeSleep);
 
     // Cascade bookkeeping: forcing below the front reaches the modes below it, so keep the running
     // sum of their input-2 gains squared, in frequency order, to know how much energy a given

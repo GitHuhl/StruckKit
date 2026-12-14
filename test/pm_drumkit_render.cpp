@@ -412,6 +412,32 @@ int main(int argc, char** argv) {
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
 
+      // Rock beat: 4 bars at 100 BPM. Kick on 1 and 3 (plus the and-of-3 in bars 2 and 4),
+      // snare on 2 and 4, eighth-note closed hats accented on the beat, a crash on the first
+      // downbeat, an open hat on the and-of-4 of bar 3 closed by bar 4's first hat.
+      {
+         const double bpm = 100.0, e8 = 30.0 / bpm;   // one eighth note, s
+         const uint8_t kick = 60, snare = 64, hatC = 70, hatO = 66, crash = 61;
+         std::vector<Hit> rock;
+         for (int bar = 0; bar < 4; ++bar) {
+            const double b0 = bar * 8 * e8;
+            for (int i = 0; i < 8; ++i) {
+               const double t8 = b0 + i * e8;
+               const bool openHere = (bar == 2 && i == 7);
+               if (!(bar == 0 && i == 0))
+                  rock.push_back({ t8, openHere ? hatO : hatC, (uint16_t)(openHere ? 0xD000 : (i % 2 ? 0x8000 : 0xD800)) });
+            }
+            rock.push_back({ b0, kick, 0xF000 });
+            rock.push_back({ b0 + 4 * e8, kick, 0xE000 });
+            if (bar % 2) rock.push_back({ b0 + 5 * e8, kick, 0xB000 });
+            rock.push_back({ b0 + 2 * e8, snare, 0xF000 });
+            rock.push_back({ b0 + 6 * e8, snare, 0xFFFF });
+         }
+         rock.push_back({ 0.0, crash, 0xF000 });
+         std::stable_sort(rock.begin(), rock.end(), [](const Hit& a, const Hit& b) { return a.at < b.at; });
+         writeWav(outDir + "/rock_beat.wav", render(rock, 32 * e8 + 2.0, {}));
+      }
+
       // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.
       std::vector<Hit> kseq;
       double kt = 0.0;

@@ -105,6 +105,7 @@ add_library(pm_framework STATIC
     src/Module/DrumKitModule.cpp
     src/Module/ResonatorBank.cpp
     src/Module/Cymbal.cpp
+    src/Module/ShellCymbal.cpp
     src/Module/ModuleFactory.cpp
     src/Voice/ModuleMap.cpp
     src/Voice/pm_module_specs.cpp
@@ -458,6 +459,8 @@ target_link_libraries(pm-modalbank-test PRIVATE pm_framework)
 
 # Listening/measuring bench for the physically voiced drums (not a CTest: it reports, it doesn't
 # assert). Pass an output dir to also write WAVs.
+add_executable(pm-cymbal-compare test/pm_cymbal_compare.cpp)
+target_link_libraries(pm-cymbal-compare PRIVATE pm_framework)
 add_executable(pm-drumkit-render test/pm_drumkit_render.cpp)
 target_link_libraries(pm-drumkit-render PRIVATE pm_framework)
 

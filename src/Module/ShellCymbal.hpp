@@ -65,10 +65,12 @@ public:
         bool   hat           = false;
         double hatGapMm      = 20.0;     // rest gap rim -> bottom; < 0 = pressed together
         double hatTiltMm     = 0.3;      // the clutch's tilt: the gap varies by +- this around the rim
+
+        bool operator==(const Config& o) const;
     };
 
     void setSampleRate(double sr);
-    void configure(const Config& c);
+    void configure(const Config& c);    // rebuilds the modes only if the config changed
     void reset();
 
     // velocity 0..1 maps to a stick speed of 0 .. maxStickSpeed; contact in seconds.
@@ -80,11 +82,15 @@ public:
 
     void process(float* outL, float* outR, int n);
 
+    // Stroke over and the last process() call's output stayed below `threshold`.
+    bool   isQuiet(float threshold = 1.0e-6f) const { return mStrikePos < 0 && mLastPeak < threshold; }
+
     int    modeCount() const { return mCount; }
     double topFrequency() const { return mTopHz; }
     double strain() const { return mLastStrain; }   // |e|, for inspection
     double maxRimMm() const { return mMaxRim * 1e3; } // largest rim displacement seen at a contact
     long   impacts() const { return mImpacts; }
+    long   strongSamples() const { return mStrongSamples; }   // samples on the conservative update
     double meanNormalN() const { return mContactSamples > 0 ? mSumN / mContactSamples : 0.0; }
     double meanFrictionN() const { return mContactSamples > 0 ? mSumT / mContactSamples : 0.0; }       // separate rim collisions since the strike
     double contactShare() const { return mContactSamples > 0 ? (double)mContactOn / mContactSamples : 0.0; }
@@ -113,6 +119,9 @@ private:
     alignas(32) float mStrike[kMaxModes] = {};                                      // phi_k at the strike point
     alignas(32) float mAk[kMaxModes] = {}, mBk[kMaxModes] = {};                     // stretch coupling
     alignas(32) float mOutL[kMaxModes] = {}, mOutR[kMaxModes] = {};                 // velocity -> output
+    long   mStrongSamples = 0;            // samples run on the conservative update (introspection)
+    float  strikeForceAt(int pos) const;
+    float  mKbMin = -1.0e30f, mKbMax = 1.0e30f;   // stability clamp on the stretch stiffness
     double mTwoC = 0.0;                   // 2 C (N/m^2 * m^2 = N.m): force scale of the stretch
 
     // stroke
@@ -120,6 +129,7 @@ private:
     double mStrikeForce = 0.0;            // peak of the Hann force pulse (N)
     double mLastStrain = 0.0;
     float  mNextL = 0.0f, mNextP = 0.0f;  // stretch sums of the latest x, for the next sample
+    float  mLastPeak = 0.0f;              // largest |output| of the last process() call
 
     // hi-hat contact
     alignas(32) float mRim[kContacts][kMaxModes] = {};   // phi_k at each contact point on the rim

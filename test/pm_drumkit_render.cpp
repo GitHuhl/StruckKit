@@ -473,6 +473,30 @@ int main(int argc, char** argv) {
          writeWav(outDir + "/rock_beat.wav", render(rock, bars * 8 * e8 + 3.5, {}));
       }
 
+      // Coupling study: the kick alone, then a tom fill into the kick, with the drums' coupling
+      // (Sympathy) off and on. The difference is what the resting snare (wires) and toms add.
+      {
+         std::vector<Hit> seq;
+         for (int i = 0; i < 4; ++i) seq.push_back({ 0.1 + 0.6 * i, 60, (uint16_t)(i == 3 ? 0xFFFF : 0xC000) });
+         const double f0 = 2.8;
+         const uint8_t fill[8] = { 71, 71, 69, 69, 67, 67, 67, 60 };
+         for (int i = 0; i < 8; ++i) seq.push_back({ f0 + 0.15 * i, fill[i], (uint16_t)0xE000 });
+         const Stereo off = render(seq, 6.0, { { DrumKitParamItemSympathy, 0.0f } });
+         const Stereo on  = render(seq, 6.0, { { DrumKitParamItemSympathy, 0.5f } });
+         Stereo diff = on;
+         double eOn = 0.0, eD = 0.0, pk = 0.0;
+         for (size_t i = 0; i < on.L.size(); ++i) {
+            diff.L[i] -= off.L[i]; diff.R[i] -= off.R[i];
+            eOn += (double)on.L[i] * on.L[i]; eD += (double)diff.L[i] * diff.L[i];
+            pk = std::max(pk, (double)std::fabs(diff.L[i]));
+         }
+         std::printf("coupling: sympathetic part %.1f dB below the kit, peak %.4f\n",
+                     10.0 * std::log10(eOn / std::max(1e-30, eD)), pk);
+         writeWav(outDir + "/coupling_off.wav", off);
+         writeWav(outDir + "/coupling_on.wav", on);
+         writeWav(outDir + "/coupling_only.wav", diff);
+      }
+
       // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.
       std::vector<Hit> kseq;
       double kt = 0.0;

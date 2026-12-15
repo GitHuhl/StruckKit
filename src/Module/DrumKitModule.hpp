@@ -27,6 +27,9 @@
 #include "Module.hpp"
 #include "pm_midi.h"
 
+struct ModuleSharedState;
+// The kit's shared state: the hi-hat choke and the coupling between the drums (DrumKitModule.cpp).
+extern ModuleSharedState* CreateDrumKitSharedState();
 extern const void        InitDrumKitModule(uint32_t count, Module* module);
 extern const void        DeinitDrumKitModule(Module* module);
 extern const void        ResetDrumKitModule(Module* module);

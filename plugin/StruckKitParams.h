@@ -44,6 +44,7 @@ enum ParamIndex {
    kParamPercDecay,      // short <-> long ring
    // --- Master (appended: the CLAP param id is the index) ---
    kParamVoices,         // polyphony: index into kVoiceCounts (10 / 16 / 20 / 32)
+   kParamSympathy,       // coupling between the drums: none, 0.5 as a real kit rings (snare buzz, tom ring), 1 twice that
    kParamCount
 };
 
@@ -93,6 +94,7 @@ static constexpr ParamSpec kParams[kParamCount] = {
    {"Perc Decay",     "percDecay",     "", 0.0f, 1.0f, 0.50f,  false, false},
    // Master (appended)
    {"Voices",         "voices",        "", 0.0f, 3.0f, 1.0f,   false, true },
+   {"Sympathy",       "sympathy",      "", 0.0f, 1.0f, 0.5f,   false, false},
 };
 
 // Polyphony choices for kParamVoices; the oldest voice is stolen beyond the count. 16 (the default)

@@ -439,6 +439,8 @@ enum DrumKitParamItem : NSUInteger {
    // --- Percussion (cowbell, agogo, claves, wood blocks, triangle) ---
    DrumKitParamItemPercTune,      // size: all of them move together, +-5 semitones
    DrumKitParamItemPercDecay,     // ring: short <-> long
+   // --- Kit ---
+   DrumKitParamItemSympathy,      // coupling between the drums: 0 none, 0.5 as a real kit rings, 1 twice that
 };
 
 // Per-parameter constants (portable): the source for CLAP clap_param_info generation.

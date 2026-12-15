@@ -432,20 +432,25 @@ int main(int argc, char** argv) {
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
 
-      // Rock beat: 4 bars at 100 BPM. Kick on 1 and 3 (plus the and-of-3 in bars 2 and 4),
-      // snare on 2 and 4, eighth-note closed hats accented on the beat, a crash on the first
-      // downbeat, an open hat on the and-of-4 of bar 3 closed by bar 4's first hat.
+      // Rock beat: 8 bars at 100 BPM, every hi-hat position. Kick on 1 and 3 (plus the and-of-3
+      // in even bars), snare on 2 and 4. Bars 1-4: closed eighths accented on the beat, an open
+      // hat on the and-of-4 of bars 2 and 4 closed by the next bar's first hat. Bars 5-6: the
+      // half-open wash. Bars 7-8: closed again, an open hat into the end. Crashes on bar 1, bar 5
+      // and the final downbeat.
       {
          const double bpm = 100.0, e8 = 30.0 / bpm;   // one eighth note, s
-         const uint8_t kick = 60, snare = 64, hatC = 70, hatO = 66, crash = 61;
+         const uint8_t kick = 60, snare = 64, hatC = 70, hatH = 68, hatO = 66, crash = 61, crash2 = 63;
+         const int bars = 8;
          std::vector<Hit> rock;
-         for (int bar = 0; bar < 4; ++bar) {
+         for (int bar = 0; bar < bars; ++bar) {
             const double b0 = bar * 8 * e8;
+            const bool half = (bar == 4 || bar == 5);
             for (int i = 0; i < 8; ++i) {
                const double t8 = b0 + i * e8;
-               const bool openHere = (bar == 2 && i == 7);
-               if (!(bar == 0 && i == 0))
-                  rock.push_back({ t8, openHere ? hatO : hatC, (uint16_t)(openHere ? 0xD000 : (i % 2 ? 0x8000 : 0xD800)) });
+               const bool openHere = (i == 7 && (bar == 1 || bar == 3 || bar == 7));
+               if ((bar == 0 || bar == 4) && i == 0) continue;   // the crash takes the downbeat
+               const uint8_t hat = openHere ? hatO : half ? hatH : hatC;
+               rock.push_back({ t8, hat, (uint16_t)(openHere ? 0xD000 : (i % 2 ? 0x8000 : 0xD800)) });
             }
             rock.push_back({ b0, kick, 0xF000 });
             rock.push_back({ b0 + 4 * e8, kick, 0xE000 });
@@ -454,6 +459,9 @@ int main(int argc, char** argv) {
             rock.push_back({ b0 + 6 * e8, snare, 0xFFFF });
          }
          rock.push_back({ 0.0, crash, 0xF000 });
+         rock.push_back({ 4 * 8 * e8, crash2, 0xF000 });
+         rock.push_back({ bars * 8 * e8, kick, 0xFFFF });
+         rock.push_back({ bars * 8 * e8, crash, 0xFFFF });
          // Limbs never land exactly together: hits due at the same time go kick, snare, then
          // hats and crash, and no two land closer than 7 ms.
          auto rank = [&](uint8_t n) { return n == kick ? 0 : n == snare ? 1 : 2; };
@@ -462,7 +470,7 @@ int main(int argc, char** argv) {
          });
          for (size_t i = 1; i < rock.size(); ++i)
             rock[i].at = std::max(rock[i].at, rock[i - 1].at + 0.007);
-         writeWav(outDir + "/rock_beat.wav", render(rock, 32 * e8 + 2.0, {}));
+         writeWav(outDir + "/rock_beat.wav", render(rock, bars * 8 * e8 + 3.5, {}));
       }
 
       // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.

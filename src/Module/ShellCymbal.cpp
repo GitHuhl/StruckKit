@@ -104,6 +104,7 @@ void ShellCymbal::reset() {
     std::fill_n(mX1, kMaxModes, 0.0f);
     std::fill_n(mX0, kMaxModes, 0.0f);
     mStrikePos = -1;
+    mSavOn = false;
 }
 
 void ShellCymbal::rebuild() {
@@ -570,16 +571,25 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         float accOL[8] = {}, accOR[8] = {}, accL[8] = {}, accP[8] = {};
         // Strong stretch (a thin crash hit hard): the explicit update below goes unstable once the
         // tension stiffens the top modes past what it can hold, so while the stretch is within
-        // half of that limit of it, switch to the energy-conserving form. V = C(e^2 - L^2),
-        // e = L + P: the e^2 part is taken as -C (e[n+1] + e[n-1]) grad e(x[n]) with e[n+-1]
-        // linearised about x[n] (the standard conservative scheme for a tension nonlinearity,
-        // stable at any amplitude), implicit along the one direction g = grad e and solved
-        // exactly (Sherman-Morrison); the -L^2 part is linear and stays explicit. It costs a
-        // second pass over the modes, so only the loud first moments pay for it.
-        const bool strong = nl && (kBraw < 0.5f * mKbMin || kBraw > 0.5f * mKbMax);
+        // half of that limit, switch to the energy-stable form. V = C(e^2 - L^2), e = L + P.
+        // The e^2 part uses an auxiliary variable (the "scalar auxiliary variable" scheme for
+        // tension nonlinearities): the stretch E is carried from step to step, at half steps,
+        // and moved only by the motion, E[n+1/2] = E[n-1/2] + g.(x[n+1] - x[n-1]) / 2 with
+        // g = grad e(x[n]); the force is -2C g (E[n+1/2] + E[n-1/2]) / 2. That keeps a discrete
+        // energy that cannot grow, at any amplitude (recomputing E from x each step, as a first
+        // version did, loses that and can run away on a small, thin cymbal hit hard). Implicit
+        // along the one direction g, solved exactly (Sherman-Morrison). The -L^2 part is linear
+        // and stays explicit. It costs a second pass over the modes, so only the loud first
+        // moments pay for it.
+        // Hysteresis: in at half the limit, out only at a fifth of it, so the update does not
+        // flicker between the two forms (each re-entry re-seeds E from x, a small energy kick).
+        const float in = mSavOn ? 0.2f : 0.5f;
+        const bool strong = nl && (kBraw < in * mKbMin || kBraw > in * mKbMax);
+        if (!strong) mSavOn = false;   // on the explicit update E is x's own; re-seed on return
         if (!kHat && strong) {
             const float Cc = (float)(0.5 * mTwoC);
             const float kL = (float)mTwoC * sL;           // +2 C L a_k
+            if (!mSavOn) { mSavE = (double)sL + sP; mSavOn = true; }   // entering: E from x
             float accD[8] = {}, accG[8] = {};
             for (int i = 0; i < N; i += 8)
                 for (int l = 0; l < 8; ++l) {
@@ -588,12 +598,15 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                     const float g  = ak[k] + 2.0f * bk[k] * x;
                     const float xf = a1[k] * x + a2[k] * x0[k] + cc[k] * (Fs * sk[k] + kL * ak[k]);
                     accD[l] += cc[k] * g * g;
-                    accG[l] += g * (xf + x0[k] - 2.0f * x);
+                    accG[l] += g * (xf - x0[k]);
                     x0[k] = xf;                           // x[n-1] is no longer needed
                 }
             float D = 0.0f, G = 0.0f;
             for (int l = 0; l < 8; ++l) { D += accD[l]; G += accG[l]; }
-            const float Z = -Cc * (2.0f * (sL + sP) + G) / (1.0f + Cc * D);
+            // x+ = xf + Z c g,  Z = -C (E+ + E-),  E+ = E- + (G + Z D) / 2,  G = g.(xf - x-)
+            const double Em = mSavE;
+            const float Z = (float)(-Cc * (2.0 * Em + 0.5 * G) / (1.0 + 0.5 * Cc * D));
+            mSavE = Em + 0.5 * ((double)G + (double)Z * D);
             for (int i = 0; i < N; i += 8)
                 for (int l = 0; l < 8; ++l) {
                     const int k = i + l;

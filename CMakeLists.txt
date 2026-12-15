@@ -453,6 +453,8 @@ target_link_libraries(pm-drumkit-test PRIVATE pm_framework)
 
 add_executable(pm-snare-test test/pm_snare_test.cpp)
 target_link_libraries(pm-snare-test PRIVATE pm_framework)
+add_executable(pm-shell-stability-test test/pm_shell_stability_test.cpp)
+target_link_libraries(pm-shell-stability-test PRIVATE pm_framework)
 
 add_executable(pm-modalbank-test test/pm_modalbank_test.cpp)
 target_link_libraries(pm-modalbank-test PRIVATE pm_framework)
@@ -463,6 +465,8 @@ add_executable(pm-cymbal-compare test/pm_cymbal_compare.cpp)
 target_link_libraries(pm-cymbal-compare PRIVATE pm_framework)
 add_executable(pm-drumkit-render test/pm_drumkit_render.cpp)
 target_link_libraries(pm-drumkit-render PRIVATE pm_framework)
+add_executable(pm-kit-perf test/pm_kit_perf.cpp)
+target_link_libraries(pm-kit-perf PRIVATE pm_framework)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     # pm-selftest only pulls in light headers → fully strict (optionally -Werror in CI).
@@ -472,7 +476,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     endif()
     # tests that pull in vendored headers → relaxed (unused params in inline methods).
     foreach(t pm-module-test pm-sinosc-test pm-ifscore-test pm-adsr-test pm-modules-test pm-factory-test
-              pm-voice-test pm-voicemanager-test pm-modroute-test pm-drumkit-test pm-modalbank-test pm-drumkit-render pm-snare-test)
+              pm-voice-test pm-voicemanager-test pm-modroute-test pm-drumkit-test pm-modalbank-test pm-drumkit-render pm-kit-perf pm-snare-test pm-shell-stability-test)
         target_compile_options(${t} PRIVATE -Wall -Wno-unknown-pragmas -Wno-unused-parameter)
     endforeach()
 endif()
@@ -516,6 +520,7 @@ add_test(NAME pm-modalbank COMMAND pm-modalbank-test)
 set_tests_properties(pm-modalbank PROPERTIES PASS_REGULAR_EXPRESSION "ALL PASS")
 
 add_test(NAME pm-snare COMMAND pm-snare-test)
+add_test(NAME pm-shell-stability COMMAND pm-shell-stability-test)
 set_tests_properties(pm-snare PROPERTIES PASS_REGULAR_EXPRESSION "ALL PASS")
 
 # The UI's Save / Load file format, without the UI.

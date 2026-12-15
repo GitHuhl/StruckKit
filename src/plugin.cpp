@@ -179,6 +179,8 @@ AUParameterAddress vmAddress(uint32_t paramIndex) {
         DrumKitParamItemPercTune,      DrumKitParamItemPercDecay,
         DrumKitParamItem(0),           // Voices: a VoiceManager setting, see applyParam
         DrumKitParamItemSympathy,
+        DrumKitParamItemSnareShell,
+        DrumKitParamItemKickBeater,
     };
     if (paramIndex >= uint32_t(kParamCount) || paramIndex == uint32_t(kParamVoices))
         return 0;

@@ -43,6 +43,8 @@ static constexpr PresetKey kPresetKeys[kParamCount] = {
    /*PercDecay*/     {"Percussion", "decay"},
    /*Voices*/        {"Master", "voices"},
    /*Sympathy*/      {"Master", "sympathy"},
+   /*SnareShell*/    {"Snare",  "shell"},
+   /*KickBeater*/    {"Kick",   "beater"},
 };
 
 } // namespace struckkit

@@ -473,6 +473,20 @@ int main(int argc, char** argv) {
          writeWav(outDir + "/rock_beat.wav", render(rock, bars * 8 * e8 + 3.5, {}));
       }
 
+      // Shell and hardware study: the snare with a maple then a brass shell (strokes, then a
+      // rimshot), a tom run, and the kick with a felt then a hard beater.
+      {
+         std::vector<Hit> sn;
+         for (int i = 0; i < 3; ++i) sn.push_back({ 0.1 + 0.7 * i, 64, (uint16_t)(0xFFFF - i * 0x3000) });
+         sn.push_back({ 2.2, 65, 0xF000 });
+         writeWav(outDir + "/snare_shell_wood.wav",  render(sn, 3.2, { { DrumKitParamItemSnareShell, 0.0f } }));
+         writeWav(outDir + "/snare_shell_metal.wav", render(sn, 3.2, { { DrumKitParamItemSnareShell, 1.0f } }));
+         std::vector<Hit> kk;
+         for (int i = 0; i < 4; ++i) kk.push_back({ 0.1 + 0.5 * i, 60, (uint16_t)(i % 2 ? 0x9000 : 0xFFFF) });
+         writeWav(outDir + "/kick_beater_felt.wav", render(kk, 2.6, { { DrumKitParamItemKickBeater, 0.0f } }));
+         writeWav(outDir + "/kick_beater_hard.wav", render(kk, 2.6, { { DrumKitParamItemKickBeater, 1.0f } }));
+      }
+
       // Coupling study: the kick alone, then a tom fill into the kick, with the drums' coupling
       // (Sympathy) off and on. The difference is what the resting snare (wires) and toms add.
       {

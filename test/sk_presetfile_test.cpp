@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
       const bool ok = readPresetFile(e.path().string(), d);
       bool all = ok;
       for (uint32_t i = 0; ok && i < kParamCount; ++i) {
-         if (i == kParamVoices || i == kParamSympathy) continue;   // came after the factory presets, which leave them alone
+         if (i >= kParamVoices) continue;   // came after the factory presets, which leave them alone
          float v;
          if (!find(d, std::string(kPresetKeys[i].module) + "." + kPresetKeys[i].item, v)) all = false;
       }

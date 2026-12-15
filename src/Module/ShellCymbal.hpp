@@ -141,8 +141,15 @@ private:
     float  mLastPeak = 0.0f;              // largest |output| of the last process() call
 
     // hi-hat contact
-    alignas(32) float mRim[kContacts][kMaxModes] = {};   // phi_k at each contact point on the rim
-    alignas(32) float mSlip[kContacts][kMaxModes] = {};  // (h/2) dphi_k/dr there: in-plane slip per unit x_k
+    // per mode: rim and rim-slip shape on cos(m theta) / sin(m theta); modes grouped by m
+    alignas(32) float mRc[kMaxModes] = {}, mRs[kMaxModes] = {}, mSc[kMaxModes] = {}, mSs[kMaxModes] = {};
+    std::vector<int>   mSegB, mSegE, mSegM;                   // groups: [begin, end), m
+    std::vector<float> mSegCos[kContacts], mSegSin[kContacts];  // cos / sin(m theta_j) per group
+    std::vector<float> mSegRC, mSegRS, mSegSC1, mSegSS1, mSegSC0, mSegSS0;   // scratch, per group
+    alignas(32) float mPu[kMaxModes] = {}, mPv[kMaxModes] = {};   // scratch: rim products per mode
+    float segDot(const float* c, const float* s, const float* C, const float* S) const;
+    void segAdd(const float* u, const float* v, float* C, float* S) const;
+    void segSums(const float* c, const float* s, const float* x, float* C, float* S) const;
     double mGt[kContacts] = {};                           // sum_k c_k slip_jk^2
     double mPrevSlipPos[kContacts] = {};                  // slip coordinate at the end of last sample
     // felt clutch at the centre: up-down (m = 0 modes) and tilt about two axes (m = 1 modes)

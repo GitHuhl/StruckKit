@@ -18,6 +18,7 @@
 #include "ChokeGroupState.hpp"
 #include "MembraneModes.hpp"
 #include "Cymbal.hpp"
+#include "ShellCymbal.hpp"
 #include "ModalBank.hpp"
 #include "SnareWires.hpp"
 
@@ -259,6 +260,9 @@ struct DrumKitState {
     // Crashes and hi-hats: the plate model (see Cymbal.hpp). Rebuilt only when its configuration
     // changes; like the drum banks it keeps ringing through a re-strike of the same cymbal.
     Cymbal        cymbal;
+    // Crashes and the open hat: the shallow-shell model (ShellCymbal.hpp). The ride and the
+    // closed / half-open hats stay on Cymbal until the shell's hi-hat contact is ready.
+    ShellCymbal   shell;
 };
 
 static inline void resetVoiceDSP(DrumKitState* st) {
@@ -288,7 +292,7 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
         // A felt beater is soft and heavy: it stays on the head for milliseconds, and the felt
         // stiffens as it is crushed, so a hard stroke is a markedly briefer (brighter) contact.
         case DrumKick: case DrumKick2:
-                         hardSec = 0.0014;  softSec = 0.0045; break;
+                         hardSec = 0.0009;  softSec = 0.0030; break;
         case DrumSnare:  hardSec = 0.00025; softSec = 0.0010; break;
         case DrumSnare2: hardSec = 0.00025; softSec = 0.00025; force = 2.3; break;
         // Hands are soft and heavy next to a stick: fingers on a conga stay in contact a few ms,
@@ -356,8 +360,13 @@ static inline void cacheStrikeWeights(DrumKitState* st, double rho) {
     st->cachedRho = rho;
 }
 
+// higherMonopoleGain: the boost for the (0,2), (0,3), ... modes. Their ring-shaped nodes cancel
+// much of their volume flow, so on a big, low drum they radiate far less than the (0,1) pair; a
+// negative value (the default) means the same boost as the pair.
 static double fillHeadModes(DrumKitState* st, double rho, const Membrane::CoupledMode pair[2],
-                            const double pairExtraDamp[2], double monopoleGain, double axisymDamp) {
+                            const double pairExtraDamp[2], double monopoleGain, double axisymDamp,
+                            double higherMonopoleGain = -1.0) {
+    const double higherGain = (higherMonopoleGain < 0.0) ? monopoleGain : higherMonopoleGain;
     cacheStrikeWeights(st, rho);
     const double j01 = kMembraneIndex[0].j;
     double energy = 0.0;
@@ -369,7 +378,7 @@ static double fillHeadModes(DrumKitState* st, double rho, const Membrane::Couple
     }
     for (int k = 1; k < kMembraneIndexCount && nb < ModalBank::kMaxModes; ++k) {
         const MembraneModeIndex& m = kMembraneIndex[k];
-        const double amp = st->strikeWeights[k] * ((m.m == 0) ? monopoleGain : 1.0);
+        const double amp = st->strikeWeights[k] * ((m.m == 0) ? higherGain : 1.0);
         st->bodyModes[nb++] = { (float)(m.j / j01), (float)amp, (float)((m.m == 0) ? axisymDamp : 1.0) };
         energy += amp * amp;
     }
@@ -786,19 +795,20 @@ struct KickSpec {
 };
 static inline KickSpec kickSpec(DrumVoiceType drum) {
     //                              f0    air   reso   T60   bend   (set by ear)
-    if (drum == DrumKick2) return { 60.0, 0.16, 1.10, 0.45, 0.10 };   // 20", tighter
-    return                        { 50.0, 0.12, 1.05, 0.60, 0.12 };   // 22", deeper
+    if (drum == DrumKick2) return { 60.0, 0.16, 1.10, 0.45, 0.24 };   // 20", tighter
+    return                        { 50.0, 0.12, 1.05, 0.60, 0.30 };   // 22", deeper
 }
 static constexpr double kKickResonantMass = 1.0;
 static constexpr double kKickPortLoss     = 0.45;   // T60 factor on the pair's out-of-phase mode
-static constexpr double kKickMonopoleGain = 3.5;
+static constexpr double kKickMonopoleGain = 9.0;
+static constexpr double kKickHigherMonopole = 1.0;   // no boost: the (0,2), (0,3) rings largely cancel
 static constexpr double kKickAxisymDamp   = 0.85;
 static constexpr float  kKickDampTilt     = 1.1f;   // the pillow eats the highs
 static constexpr double kKickStrikeRho    = 0.12;   // the beater hits near the centre
 static constexpr double kKickBodyLevel    = 0.62;
 static constexpr double kKickSlapHz       = 2600.0;
 static constexpr double kKickSlapTau      = 0.0009;
-static constexpr double kKickSlapLevel    = 0.12;
+static constexpr double kKickSlapLevel    = 0.45;
 
 static void renderKick(DrumKitState* st, float level, float* outL, float* outR, uint32_t count) {
     const double   sr   = st->sampleRate;
@@ -808,7 +818,8 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
     Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
     // Mode 0 moves both heads together (air barely compressed); mode 1 pumps air through the port.
     const double pairDamp[2] = { 1.0, kKickPortLoss };
-    const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp);
+    const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp,
+                                            kKickHigherMonopole);
     st->bank.setMaterial(st->bodyMaterial);
     st->bank.invalidate();
     st->bank.setModeCount(st->bodyMaterial.count);
@@ -1165,6 +1176,18 @@ static constexpr double kCrashLevel      = 0.85;
 static constexpr double kRideLevel       = 0.7;
 static constexpr double kTipTrim         = 0.35;    // a tip stroke's sharper transient peaks higher
 static constexpr double kHatLevel        = 0.55;
+// Shell model (crashes, open hat): its output is in physical units, so its own levels (set by ear
+// so full-velocity strokes peak like the rest of the kit), and its stick (estimates): the crash
+// shoulder with the arm behind it, the tip for hats and bow strokes.
+static constexpr double kShellCrashLevel    = 1.3;    // x mass relative to a 20" at 0.85 mm, see renderCymbal
+static constexpr double kShellHatLevel      = 2.2;
+static constexpr double kShellRideLevel     = 4.6;
+static constexpr double kShellHatPressN     = 60.0;   // N: a foot holding the hat closed (estimate)
+static constexpr double kShellHatTiltMm     = 0.25;   // the clutch's tilt across the rim (estimate)
+static constexpr double kShellShoulderMass  = 0.08;   // kg
+static constexpr double kShellShoulderSpeed = 10.0;   // m/s at velocity 1
+static constexpr double kShellTipMass       = 0.03;
+static constexpr double kShellTipSpeed      = 7.0;
 
 static inline bool isHiHat(DrumVoiceType d) {
     return d == DrumHatOpen || d == DrumHatHalf || d == DrumHatClosed;
@@ -1228,24 +1251,92 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
     hardSec        = 0.00010 + (0.00005 - 0.00010) * stroke;
 }
 
+// Which cymbals run on the shell model.
+static inline bool usesShell(DrumVoiceType d) {
+    return isCymbal(d);   // all of them: crashes, ride, and the hi-hat in every pedal position
+}
+
+// The shell model's configuration from the same knobs (and the Cymbal setup they map to).
+static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config& cc, ShellCymbal::Config& c) {
+    c.diameterInch = cc.diameterInch;
+    c.thicknessMm  = cc.thicknessMm;
+    c.domeRise     = cc.domeRise;
+    c.lossFactor   = cc.lossFactor;
+    c.maxT60       = cc.maxT60;
+    c.strikeRadius = cc.strikeRadius;
+    c.seed         = cc.seed;
+    c.hat          = false;   // the open hat never touches its bottom cymbal: no contact to run
+    if (isHiHat(drum)) {
+        c.tipMass = kShellTipMass;
+        c.maxStickSpeed = kShellTipSpeed;
+        // The felts and the contact shape the decay, not a T60 cap: give every pedal position the
+        // open hat's cap and let the physics close it down.
+        c.maxT60 = kHatOpenMaxT60;
+        const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
+        if (drum == DrumHatClosed) {
+            c.hat = true;
+            c.hatPressN = kShellHatPressN;
+        } else if (drum == DrumHatHalf) {
+            // Half-open: the rims a fraction of a millimetre apart, the clutch's tilt bringing one
+            // side to just touching (so no settling is needed: the rest state is untouched), and
+            // the foot light. Sizzle: a smaller gap and a looser clutch (the top rocks lower and
+            // longer, so it clatters in bursts rather than buzzing).
+            c.hat = true;
+            c.hatTiltMm  = kShellHatTiltMm;
+            c.hatGapMm   = kShellHatTiltMm + 0.6 * (1.0 - sizzle);
+            c.hatLiftHz  = 30.0 + (12.0 - 30.0) * sizzle;
+            c.hatTiltHz  = 60.0 + (22.0 - 60.0) * sizzle;
+            c.hatClutchQ = 2.0 + (7.0 - 2.0) * sizzle;
+        }
+    } else if (isRide(drum)) {
+        c.tipMass = kShellTipMass;          // tip on the bow / bell
+        c.maxStickSpeed = kShellTipSpeed;
+    } else {
+        // Stroke: the shoulder on the edge with the arm behind it (0) to the tip on the bow (1).
+        const double stroke = (double)module->getParamValue(DrumKitParamItemCrashStroke);
+        c.tipMass       = kShellShoulderMass + (kShellTipMass - kShellShoulderMass) * stroke;
+        c.maxStickSpeed = kShellShoulderSpeed + (kShellTipSpeed - kShellShoulderSpeed) * stroke;
+    }
+}
+
 static void strikeCymbal(DrumKitState* st, Module* module) {
     Cymbal::Config c;
     double softSec, hardSec;
     cymbalSetup(module, st->drum, c, softSec, hardSec);
+    const double contact = softSec + (hardSec - softSec) * (double)st->velAmp;
+    if (usesShell(st->drum)) {
+        ShellCymbal::Config sc;
+        shellSetup(module, st->drum, c, sc);
+        st->shell.configure(sc);
+        st->shell.strike(st->velAmp, contact);
+        return;
+    }
     st->cymbal.configure(c);
-    st->cymbal.strike(st->velAmp, softSec + (hardSec - softSec) * (double)st->velAmp, 1.0);
+    st->cymbal.strike(st->velAmp, contact, 1.0);
 }
-
 static void renderCymbal(DrumKitState* st, Module* module, float level,
                          float* outL, float* outR, uint32_t count) {
     Cymbal::Config c;
     double softSec, hardSec;
     cymbalSetup(module, st->drum, c, softSec, hardSec);
-    st->cymbal.configure(c);            // no-op unless a knob moved
-    st->cymbal.process(outL, outR, (int)count);
+    const bool shell = usesShell(st->drum);
+    if (shell) {
+        ShellCymbal::Config sc;
+        shellSetup(module, st->drum, c, sc);
+        st->shell.configure(sc);        // no-op unless a knob moved
+        st->shell.process(outL, outR, (int)count);
+    } else {
+        st->cymbal.configure(c);        // no-op unless a knob moved
+        st->cymbal.process(outL, outR, (int)count);
+    }
 
     const bool  hat  = isHiHat(st->drum);
-    double familyLevel = hat ? kHatLevel : isRide(st->drum) ? kRideLevel : kCrashLevel;
+    // Shell crashes: the same stroke moves a lighter cymbal (smaller or thinner) much harder, so a
+    // 14" would sit ~7 dB over a 20" at the same knob; scaling by mass (area x thickness, relative
+    // to a 20" at 0.85 mm) keeps them level-matched as a kit and leaves the tone to the physics.
+    const double shellArea = (double)c.diameterInch * c.diameterInch / 400.0 * (c.thicknessMm / 0.85);
+    double familyLevel = shell ? (hat ? kShellHatLevel : isRide(st->drum) ? kShellRideLevel : kShellCrashLevel * shellArea)
+                       : hat ? kHatLevel : isRide(st->drum) ? kRideLevel : kCrashLevel;
     if (st->drum == DrumCrash1 || st->drum == DrumCrash2)
         familyLevel *= 1.0 - kTipTrim * (double)module->getParamValue(DrumKitParamItemCrashStroke);
     const float gain = (float)(familyLevel * kOutScale) * level;
@@ -1257,7 +1348,8 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
         outR[i] *= gain * st->chokeGain;
     }
     st->agePos += count;
-    if (st->cymbal.isQuiet() || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
+    const bool quiet = shell ? st->shell.isQuiet(1.0e-6f) : st->cymbal.isQuiet();
+    if (quiet || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
 }
 
 // ---- Lifecycle ----
@@ -1274,6 +1366,7 @@ const void InitDrumKitModule(uint32_t /*count*/, Module* module)
     st->wireBank.setSpread(0.0f);
     st->wires.setSampleRate(st->sampleRate);
     st->cymbal.setSampleRate(st->sampleRate);
+    st->shell.setSampleRate(st->sampleRate);
     module->state = st;
 }
 
@@ -1298,6 +1391,7 @@ const void ResetDrumKitModule(Module* module)
         st->wireBank.reset();
         st->wires.reset();
         st->cymbal.reset();
+        st->shell.reset();
         st->bankDrum = DrumNone;
         st->strikePos = -1;
     }
@@ -1367,6 +1461,7 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
             st->wireBank.reset();
             st->wires.reset();
             st->cymbal.reset();
+            st->shell.reset();
             st->bankDrum = st->drum;
         }
         startStrike(st);

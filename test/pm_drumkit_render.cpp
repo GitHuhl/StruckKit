@@ -360,6 +360,9 @@ int main(int argc, char** argv) {
    reportCymbal("crash, thin 1", Cs, 0xFFFF, { { DrumKitParamItemCrashThin, 1.0f } });
    reportCymbal("crash, thin 0 (heavy)", Cs, 0xFFFF, { { DrumKitParamItemCrashThin, 0.0f } });
    reportCymbal("crash, stroke 1 (tip/bow)", Cs, 0xB000, { { DrumKitParamItemCrashStroke, 1.0f } });
+   // the ride is on the General MIDI map only (51 ride, 53 bell)
+   reportCymbal("ride, bow, vel 1.0", 51, 0xFFFF, { { DrumKitParamItemKeyMap, 1.0f } });
+   reportCymbal("ride, bell, vel 1.0", 53, 0xFFFF, { { DrumKitParamItemKeyMap, 1.0f } });
    reportCymbal("hat open, vel 1.0", Fs, 0xFFFF, {});
    reportCymbal("hat half, vel 1.0", Gs, 0xFFFF, {});
    reportCymbal("hat closed, vel 1.0", As, 0xFFFF, {});
@@ -396,6 +399,23 @@ int main(int argc, char** argv) {
          hh.push_back({ t, Fs, 0xE000 }); t += 0.6;
          hh.push_back({ t, As, 0x9000 });   // the pedal closing it
          writeWav(outDir + "/hihat_groove.wav", render(hh, t + 1.0, {}));
+         // the same groove's half-open bar on its own, tight to loose (Sizzle 0, .6, 1)
+         for (float sz : { 0.0f, 0.6f, 1.0f }) {
+            std::vector<Hit> hb;
+            for (int i = 0; i < 8; ++i) hb.push_back({ 0.3 * i, Gs, (uint16_t)(i % 2 == 0 ? 0xE000 : 0x9000) });
+            char nm[64]; std::snprintf(nm, sizeof nm, "/hihat_half_sizzle%.1f.wav", sz);
+            writeWav(outDir + nm, render(hb, 4.0, { { DrumKitParamItemHatSizzle, sz } }));
+         }
+      }
+      {
+         // ride: a swing pattern on the bow, then the bell
+         std::vector<Hit> rd;
+         double t = 0.0;
+         for (int bar = 0; bar < 2; ++bar)
+            for (double b : { 0.0, 0.6, 0.8, 1.2, 1.8, 2.0 }) rd.push_back({ t + b, 51, (uint16_t)(b == 0.0 || b == 1.2 ? 0xC000 : 0x8000) });
+         t += 2.4 * 2;
+         for (int i = 0; i < 4; ++i) rd.push_back({ t + 0.4 * i, 53, 0xC000 });
+         writeWav(outDir + "/ride_study.wav", render(rd, t + 4.0, { { DrumKitParamItemKeyMap, 1.0f } }));
       }
    }
 
@@ -411,6 +431,39 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 24; ++i) { seq.push_back({ t, E, (uint16_t)(0x3000 + i * 0x0700) }); t += 0.045; }
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
+
+      // Rock beat: 4 bars at 100 BPM. Kick on 1 and 3 (plus the and-of-3 in bars 2 and 4),
+      // snare on 2 and 4, eighth-note closed hats accented on the beat, a crash on the first
+      // downbeat, an open hat on the and-of-4 of bar 3 closed by bar 4's first hat.
+      {
+         const double bpm = 100.0, e8 = 30.0 / bpm;   // one eighth note, s
+         const uint8_t kick = 60, snare = 64, hatC = 70, hatO = 66, crash = 61;
+         std::vector<Hit> rock;
+         for (int bar = 0; bar < 4; ++bar) {
+            const double b0 = bar * 8 * e8;
+            for (int i = 0; i < 8; ++i) {
+               const double t8 = b0 + i * e8;
+               const bool openHere = (bar == 2 && i == 7);
+               if (!(bar == 0 && i == 0))
+                  rock.push_back({ t8, openHere ? hatO : hatC, (uint16_t)(openHere ? 0xD000 : (i % 2 ? 0x8000 : 0xD800)) });
+            }
+            rock.push_back({ b0, kick, 0xF000 });
+            rock.push_back({ b0 + 4 * e8, kick, 0xE000 });
+            if (bar % 2) rock.push_back({ b0 + 5 * e8, kick, 0xB000 });
+            rock.push_back({ b0 + 2 * e8, snare, 0xF000 });
+            rock.push_back({ b0 + 6 * e8, snare, 0xFFFF });
+         }
+         rock.push_back({ 0.0, crash, 0xF000 });
+         // Limbs never land exactly together: hits due at the same time go kick, snare, then
+         // hats and crash, and no two land closer than 7 ms.
+         auto rank = [&](uint8_t n) { return n == kick ? 0 : n == snare ? 1 : 2; };
+         std::stable_sort(rock.begin(), rock.end(), [&](const Hit& a, const Hit& b) {
+            return a.at < b.at - 1e-9 || (std::fabs(a.at - b.at) <= 1e-9 && rank(a.note) < rank(b.note));
+         });
+         for (size_t i = 1; i < rock.size(); ++i)
+            rock[i].at = std::max(rock[i].at, rock[i - 1].at + 0.007);
+         writeWav(outDir + "/rock_beat.wav", render(rock, 32 * e8 + 2.0, {}));
+      }
 
       // Kick study: C then D (kick 2), each at full, medium and soft velocity, then a four-on-the-floor bar.
       std::vector<Hit> kseq;

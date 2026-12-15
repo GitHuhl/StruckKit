@@ -48,6 +48,10 @@ public:
     void process(uint32_t frameCount, Voice *voice, float *outLeft, float *outRight);
 
     VoiceState getState() { return state; }
+    // The note this voice is sounding (or ringing out), -1 if none.
+    int currentNote() const { return currentNoteOn ? (int)currentNoteOn->note : -1; }
+    // Recent output level: the block peak, held and decaying ~6 dB per 85 ms (for quietest stealing).
+    float recentPeak() const { return peakHold; }
     inline const char* stateString() const;
     
 private:
@@ -93,6 +97,7 @@ private:
     // Require kMinSilentFrames of accumulated silence instead.
     static constexpr uint32_t kMinSilentFrames = 256;
     uint32_t silentFrames = 0;
+    float peakHold = 0.0f;
 };
 
 #endif /* VoiceStateManager_hpp */

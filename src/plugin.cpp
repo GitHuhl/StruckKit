@@ -387,7 +387,7 @@ bool plug_activate(const clap_plugin_t* plugin, double sampleRate, uint32_t, uin
     setConfig(p, MIDIParamItemLegato, 0.0f);
     setConfig(p, MIDIParamItemChannelFilterValue, 0.0f);
     setConfig(p, MIDIParamItemGroupFilterValue, 0.0f);
-    setConfig(p, MIDIParamItemVoiceStealAlgorithm, float(VoiceStealAlgorithmOldest));
+    setConfig(p, MIDIParamItemVoiceStealAlgorithm, float(VoiceStealAlgorithmQuietest));
     setConfig(p, MIDIParamItemFreeRun, 0.0f);
 
     applyAllParams(p);       // includes the Voices param, so polyphony is set up

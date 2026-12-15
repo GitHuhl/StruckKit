@@ -163,6 +163,10 @@ static inline uint32_t chokeGroupForDrum(DrumVoiceType drum) {
 // ---- Kick synthesis ----
 
 static constexpr double kOutScale      = 0.9;     // leave a little headroom
+// Per-hit variation (set by ear: a steady player, not a sloppy one): +-2% of the stroke's force and
+// +-0.03 of the head's radius between strokes.
+static constexpr float  kHitVelJitter  = 0.02f;
+static constexpr float  kHitPosJitter  = 0.03f;
 
 // Bipolar white noise in [-1, 1), for the beater click.
 static inline float lcgBipolar(uint32_t& s) {
@@ -222,6 +226,9 @@ struct DrumKitState {
     float    velAmp  = 1.0f;       // velocity-scaled amplitude latched at strike
     uint32_t rng     = 0x1234567u; // noise generator
     float    chokeGain = 1.0f;     // hi-hat fast-release multiplier (1 → 0 on choke)
+    // Per-hit variation: no stick lands twice on the same spot or with exactly the same force.
+    // Latched at each strike: a small offset of the strike radius (heads), and of the velocity.
+    float    posJitter = 0.0f;
 
     // Noise bandpass filter states (stick tick / rim crack).
     double   nz1 = 0.0, nz2 = 0.0;
@@ -560,7 +567,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     const double pos     = (double)module->getParamValue(DrumKitParamItemSnarePosition);
     const float  tension = module->getParamValue(DrumKitParamItemSnareTension);
     const double wiresLv = mapLin(module->getParamValue(DrumKitParamItemSnareWires), 0.0, kSnareWireLevel);
-    const double rho     = rimshot ? kSnareRimshotRho : 0.05 + 0.85 * pos;
+    const double rho     = rimshot ? kSnareRimshotRho : std::max(0.02, std::min(0.9, 0.05 + 0.85 * pos + st->posJitter));
 
     // --- mode tables ---
     Membrane::CoupledMode pair[2];
@@ -704,7 +711,7 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     const double a    = size.radiusInch * 0.0254;
     const double f0   = 2.40483 * c / (2.0 * M_PI * a);          // batter (0,1), in vacuo
     const double t60  = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale;
-    const double rho  = 0.05 + 0.85 * (double)module->getParamValue(DrumKitParamItemTomPosition);
+    const double rho  = std::max(0.02, std::min(0.9, 0.05 + 0.85 * (double)module->getParamValue(DrumKitParamItemTomPosition) + st->posJitter));
     const double reso = mapExp(module->getParamValue(DrumKitParamItemTomReso), 0.75, 1.5);   // wr / wb
 
     // --- mode table ---
@@ -1452,7 +1459,9 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
         st->pendingTrigger = false;
         st->playing = true;
         st->agePos  = 0;
-        st->velAmp  = std::max(0.0f, std::min(1.0f, st->pendingVel));
+        // (from the voice's own running noise generator, so renders stay deterministic)
+        st->velAmp  = std::max(0.0f, std::min(1.0f, st->pendingVel * (1.0f + kHitVelJitter * lcgBipolar(st->rng))));
+        st->posJitter = kHitPosJitter * lcgBipolar(st->rng);
         resetVoiceDSP(st);
 
         // A different drum on this voice (a steal) must not inherit the old one's ring.

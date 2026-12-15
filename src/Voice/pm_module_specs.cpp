@@ -90,7 +90,7 @@ const std::vector<ModuleInitSpec>& getModuleInitSpecs() {
       // shared by every voice's copy so a newer hi-hat can fast-release an older one.
       {drumKit1Address, &drumKitConstantsGroup, InitDrumKitModule, DeinitDrumKitModule,
        ProcessDrumKitModule, MIDIDrumKitModule, nullptr, ResetDrumKitModule, nullptr,
-       CreateChokeGroupState},
+       CreateDrumKitSharedState},
    };
    return specs;
 }

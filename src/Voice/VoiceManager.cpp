@@ -330,8 +330,10 @@ void VoiceManager::process(uint32_t frameCount, float *left, float *right)
     std::fill_n(left, frameCount, 0.f);
     std::fill_n(right, frameCount, 0.f);
 
-    uint32_t maxVoices = uint32_t(voiceManagerParamByEnum(MIDIParamItemVoiceCount));
-    
+    // once per chunk, before any voice: shared cross-voice state advances here (e.g. the drum kit's
+    // coupling bus)
+    sharedStateRegistry.beginBlock(activeCount(), frameCount);
+
     for (size_t i = 0; i < voices.size(); ++i) {
         auto& v = voices[i];
         if (!v) continue;

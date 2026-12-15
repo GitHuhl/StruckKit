@@ -1359,6 +1359,249 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
     if (quiet || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
 }
 
+// ---- Coupling between the drums ----
+//
+// In a real kit nothing rings alone. A kick or a tom pushes air at every other drum, and the
+// rack toms sit on the kick's shell; every drum is also a resonator waiting to be driven. The
+// effect everyone hears is the snare's wires buzzing under the kick and the toms, but the toms
+// ring in sympathy too (the "tom ring" drummers tape down), and the kick booms faintly under a
+// floor tom.
+//
+// Each voice is a separate copy of this module, so the coupling runs through state shared by all
+// of them (the same object that holds the hi-hat choke):
+//
+//   sources    every sounding voice adds its output to a bus for its drum (kick, snare, each tom,
+//              and everything else together), as the sound pressure it radiates;
+//   receivers  the kit's resting drums (snare, the three toms, the kick) as their low modes only,
+//              the (0,1) pair each head forms with its resonant head through the air (see
+//              coupleHeads), tuned from the same knobs as the struck drums. Each is pushed by the
+//              pressure from every OTHER drum; the snare's resonant head moves its own set of
+//              wires (SnareWires, the same contact model as a struck snare).
+//
+// Their sound (the heads' radiation and the wires' buzz) is mixed in by whichever voice runs first
+// in each block. The bus is read one host block late (fixed at the largest block seen), a few ms:
+// about the time sound takes to cross a kit. When nothing is driving them and they have rung out
+// the receivers are skipped, so an idle kit costs nothing.
+//
+// The coupling is one way (a resting drum does not push back on the one that drove it): a drum's
+// sympathetic motion is a small fraction of the driving drum's own, so the reaction is far smaller
+// still. Gains set by ear: the buzz under a full-velocity kick sits well below a ghost note.
+
+static constexpr int    kCoupleSrcKick   = 0;
+static constexpr int    kCoupleSrcSnare  = 1;
+static constexpr int    kCoupleSrcTom    = 2;    // 2, 3, 4: low, mid, high
+static constexpr int    kCoupleSrcOther  = 5;    // cymbals, hand drums, percussion
+static constexpr int    kCoupleSources   = 6;
+static constexpr int    kCoupleReceivers = 5;    // snare, tom low / mid / high, kick (as source indices 1..4, 0)
+// Pressure from source s on receiver r (set by ear). Air: all alike. The rack toms also sit on the
+// kick's shell (a mount: more of the kick reaches them); cymbals put little low end into the air.
+static constexpr float  kCoupleAir       = 1.0f;
+static constexpr float  kCoupleKickMount = 1.6f;
+static constexpr float  kCoupleCymbals   = 0.3f;
+static constexpr double kCoupleDrive     = 6.0e-6; // bus -> head force scale (set by ear)
+static constexpr double kCoupleHeadOut   = 0.6;   // receiver head velocity -> output (set by ear)
+static constexpr double kCoupleWireDrive = 1.0;   // snare resonant head -> wires (set by ear)
+static constexpr float  kCoupleSilence   = 1.0e-7f;
+
+static inline int coupleSourceOf(DrumVoiceType d) {
+    switch (d) {
+        case DrumKick: case DrumKick2:   return kCoupleSrcKick;
+        case DrumSnare: case DrumSnare2: return kCoupleSrcSnare;
+        case DrumTomLow:                 return kCoupleSrcTom;
+        case DrumTomMid:                 return kCoupleSrcTom + 1;
+        case DrumTomHigh:                return kCoupleSrcTom + 2;
+        default:                         return kCoupleSrcOther;
+    }
+}
+
+struct DrumKitShared : ChokeGroupState {
+    static constexpr int kRing = 8192, kMaxBlock = 4096;
+    float    bus[kCoupleSources][kRing] = {};
+    uint32_t writeHead = 0, blockStart = 0, frames = 0, delay = 0;
+    uint64_t block = 0, renderedBlock = 0;
+
+    // A resting drum: its (0,1) pair, batter-driven, observed at the batter (radiation) and at
+    // the resonant head (the snare's wires).
+    struct Receiver {
+        double a1[2] = {}, a2[2] = {}, c[2] = {}, b[2] = {}, s[2] = {};
+        double x1[2] = {}, x0[2] = {};
+        bool   live = false;
+    } rx[kCoupleReceivers];
+    SnareWires wires;
+    double   sampleRate = 0.0;
+    float    driveBuf[kMaxBlock] = {};
+    float    srcBuf[kCoupleSources][kMaxBlock] = {};   // scratch: this block's delayed bus, contiguous
+    float    resoBuf[kMaxBlock] = {};
+
+    void reset() override {
+        ChokeGroupState::reset();
+        for (auto& b : bus) std::fill_n(b, kRing, 0.0f);
+        for (Receiver& r : rx) { r = Receiver(); }
+        wires.reset();
+        renderedBlock = block;
+    }
+
+    void beginBlock(uint32_t /*activeVoices*/, uint32_t n) override {
+        n = std::min<uint32_t>(n, kMaxBlock);
+        blockStart = writeHead;
+        frames = n;
+        delay = std::max(delay, n);
+        for (auto& b : bus)
+            for (uint32_t i = 0; i < n; ++i) b[(blockStart + i) % kRing] = 0.0f;
+        writeHead = (writeHead + n) % kRing;
+        ++block;
+    }
+
+    void addSource(int src, const float* L, const float* R, uint32_t n, float invLevel) {
+        n = std::min(n, frames);
+        float* b = bus[src];
+        for (uint32_t i = 0; i < n; ++i) b[(blockStart + i) % kRing] += 0.5f * (L[i] + R[i]) * invLevel;
+    }
+    float delayed(int src, uint32_t i) const { return bus[src][(blockStart + kRing - delay + i) % kRing]; }
+};
+
+ModuleSharedState* CreateDrumKitSharedState() { return new DrumKitShared(); }
+
+// One receiver's pair from its tuning: in-vacuo batter (0,1) f0, the coupled pair, and each mode's
+// T60. Impulse-invariant two-pole update per mode, as ShellCymbal's (x[n+1] = a1 x + a2 x[n-1] + c F).
+static void setReceiver(DrumKitShared::Receiver& r, double sr, double f0, const Membrane::CoupledMode pair[2],
+                        const double t60[2]) {
+    for (int i = 0; i < 2; ++i) {
+        const double w  = 2.0 * M_PI * std::min(f0 * pair[i].ratio, 0.45 * sr) / sr;
+        const double rr = std::exp(-kLn1000 / (std::max(0.01, t60[i]) * sr));
+        r.a1[i] = 2.0 * rr * std::cos(w);
+        r.a2[i] = -rr * rr;
+        r.c[i]  = std::sin(w) / w;     // unit-mass force gain, per-sample units
+        r.b[i]  = pair[i].b;
+        r.s[i]  = pair[i].s;
+    }
+}
+
+// The resting drums from the current knobs (cheap: a few cos / exp per block).
+static void tuneReceivers(DrumKitShared* ks, Module* module) {
+    const double sr = ks->sampleRate;
+    Membrane::CoupledMode pair[2];
+    double t60[2];
+    {   // snare
+        const double f0  = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0);
+        const double t   = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5);
+        const double wd  = snareWireDamping(module->getParamValue(DrumKitParamItemSnareTension));
+        Membrane::coupleHeads(kSnareResonantRatio, kSnareResonantMass, kSnareAirSpring, pair);
+        for (int i = 0; i < 2; ++i)
+            t60[i] = t * kSnareAxisymDamp / (1.0 + wd * kSnareResonantMass * pair[i].s * pair[i].s)
+                   * std::pow(pair[i].ratio, -(double)kSnareDampTilt);
+        setReceiver(ks->rx[0], sr, f0, pair, t60);
+    }
+    const DrumVoiceType toms[3] = { DrumTomLow, DrumTomMid, DrumTomHigh };
+    for (int k = 0; k < 3; ++k) {
+        const TomSize size = tomSize(toms[k]);
+        const double c   = mapExp(module->getParamValue(DrumKitParamItemTomTune), kTomWaveSpeedLo, kTomWaveSpeedHi)
+                         * size.tensionOffset;
+        const double f0  = 2.40483 * c / (2.0 * M_PI * size.radiusInch * 0.0254);
+        const double t   = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale;
+        const double reso = mapExp(module->getParamValue(DrumKitParamItemTomReso), 0.75, 1.5);
+        Membrane::coupleHeads(reso, kTomResonantMass, size.airSpring, pair);
+        for (int i = 0; i < 2; ++i) {
+            const double share = pair[i].b * pair[i].b + kTomResonantMass * pair[i].s * pair[i].s / kTomResoSustain;
+            t60[i] = t / share * kTomAxisymDamp * std::pow(pair[i].ratio, -(double)kTomDampTilt);
+        }
+        setReceiver(ks->rx[1 + k], sr, f0, pair, t60);
+    }
+    {   // kick (the 22")
+        const KickSpec spec = kickSpec(DrumKick);
+        Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
+        const double damp[2] = { 1.0, kKickPortLoss };
+        for (int i = 0; i < 2; ++i)
+            t60[i] = spec.t60 * kKickAxisymDamp * damp[i] * std::pow(pair[i].ratio, -(double)kKickDampTilt);
+        setReceiver(ks->rx[4], sr, spec.f0, pair, t60);
+    }
+    ks->wires.setTension(module->getParamValue(DrumKitParamItemSnareTension));
+}
+
+// Run the resting drums for this block and add their sound to out (the first voice to run in a
+// block calls this; see the section comment).
+static void renderCoupling(DrumKitShared* ks, Module* module, float level, float* outL, float* outR, uint32_t count) {
+    count = std::min(count, ks->frames);
+    if (ks->sampleRate <= 0.0) {
+        ks->sampleRate = module->mSampleRate;
+        ks->wires.setSampleRate(ks->sampleRate);
+        ks->wires.reset();
+    }
+    const float sympathy = module->getParamValue(DrumKitParamItemSympathy);
+    if (!(sympathy > 0.0f)) return;
+
+    // This block's (delayed) pressure from each drum, contiguous, and its peak.
+    float (*src)[DrumKitShared::kMaxBlock] = ks->srcBuf;
+    float peak[kCoupleSources] = {};
+    for (int q = 0; q < kCoupleSources; ++q) {
+        for (uint32_t i = 0; i < count; ++i) src[q][i] = ks->delayed(q, i);
+        for (uint32_t i = 0; i < count; ++i) peak[q] = std::max(peak[q], std::fabs(src[q][i]));
+    }
+    // receiver r: 0 snare, 1..3 toms, 4 kick; its own drum does not drive it
+    static constexpr int kOwnSrc[kCoupleReceivers] = { kCoupleSrcSnare, kCoupleSrcTom, kCoupleSrcTom + 1,
+                                                       kCoupleSrcTom + 2, kCoupleSrcKick };
+    auto weight = [](int q, int r) {
+        if (q == kOwnSrc[r]) return 0.0f;
+        if (q == kCoupleSrcOther) return r == 0 ? kCoupleCymbals : 0.0f;   // cymbals: only the wires notice
+        if (q == kCoupleSrcKick && (r == 2 || r == 3)) return kCoupleKickMount;   // rack toms on the kick
+        return kCoupleAir;
+    };
+    const double driveScale = kCoupleDrive * 2.0 * sympathy;   // Sympathy 0.5 = as set by ear, 1 = twice that
+    bool any = !ks->wires.isQuiet();
+    bool live[kCoupleReceivers];
+    for (int r = 0; r < kCoupleReceivers; ++r) {
+        const DrumKitShared::Receiver& R = ks->rx[r];
+        float d = 0.0f;
+        for (int q = 0; q < kCoupleSources; ++q) d += weight(q, r) * peak[q];
+        live[r] = d > kCoupleSilence || std::fabs(R.x1[0]) + std::fabs(R.x1[1]) > kCoupleSilence * driveScale;
+        any |= live[r];
+    }
+    if (!any) return;
+    tuneReceivers(ks, module);
+
+    const float  wiresLv = (float)mapLin(module->getParamValue(DrumKitParamItemSnareWires), 0.0, kSnareWireLevel);
+    const double outG    = kCoupleHeadOut * kOutScale * (double)level;
+    float* drive = ks->driveBuf;
+    float* reso  = ks->resoBuf;
+    for (int r = 0; r < kCoupleReceivers; ++r) {
+        DrumKitShared::Receiver& R = ks->rx[r];
+        if (!live[r] && !(r == 0 && !ks->wires.isQuiet())) continue;
+        std::fill_n(drive, count, 0.0f);
+        for (int q = 0; q < kCoupleSources; ++q) {
+            const float g = weight(q, r) * (float)driveScale;
+            if (g == 0.0f || peak[q] == 0.0f) continue;
+            for (uint32_t i = 0; i < count; ++i) drive[i] += g * src[q][i];
+        }
+        float resoPeak = 0.0f;
+        for (uint32_t i = 0; i < count; ++i) {
+            const double F = drive[i];
+            double vel = 0.0, rs = 0.0;
+            for (int m = 0; m < 2; ++m) {
+                const double xn = R.a1[m] * R.x1[m] + R.a2[m] * R.x0[m] + R.c[m] * R.b[m] * F;
+                vel += R.b[m] * (xn - R.x1[m]);
+                rs  += R.s[m] * xn;
+                R.x0[m] = R.x1[m];
+                R.x1[m] = xn;
+            }
+            const float o = (float)(vel * outG);
+            outL[i] += o;
+            outR[i] += o;
+            reso[i] = (float)(rs * kCoupleWireDrive);
+            resoPeak = std::max(resoPeak, std::fabs(reso[i]));
+        }
+        // The snare's wires: only worth running while the head could lift a strand (a tenth of the
+        // lightest preload) or the wires are still settling.
+        if (r == 0 && (resoPeak > 1.0e-4f || !ks->wires.isQuiet())) {
+            const float wg = wiresLv * (float)kOutScale * level;
+            for (uint32_t i = 0; i < count; ++i) {
+                const float w = ks->wires.process(reso[i]) * wg;
+                outL[i] += w;
+                outR[i] += w;
+            }
+        }
+    }
+}
+
 // ---- Lifecycle ----
 
 const void InitDrumKitModule(uint32_t /*count*/, Module* module)
@@ -1507,6 +1750,16 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
         // Idle / unassigned voice.
         std::fill_n(outL, count, 0.0f);
         std::fill_n(outR, count, 0.0f);
+    }
+
+    // Coupling: this voice's sound pushes on the other drums; the first voice in a block runs them.
+    if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
+        if (st->playing || st->drum != DrumNone)
+            ks->addSource(coupleSourceOf(st->drum), outL, outR, count, level > 0.0f ? 1.0f / level : 0.0f);
+        if (ks->renderedBlock != ks->block) {
+            ks->renderedBlock = ks->block;
+            renderCoupling(ks, module, level, outL, outR, count);
+        }
     }
 
     return &module->output;

@@ -229,6 +229,25 @@ struct DrumKitState {
     // Per-hit variation: no stick lands twice on the same spot or with exactly the same force.
     // Latched at each strike: a small offset of the strike radius (heads), and of the velocity.
     float    posJitter = 0.0f;
+    float    kickBeater = 0.0f;    // latched at the strike: felt (0) .. hard plastic / wood (1)
+
+    // The drum's shell: its ring modes (see Shells), driven by the head pulling on the bearing edge.
+    struct ShellRing {
+        static constexpr int kModes = 12;
+        int   n = 0;
+        float a1[kModes] = {}, a2[kModes] = {}, b[kModes] = {}, w[kModes] = {};
+        float x1[kModes] = {}, x0[kModes] = {};
+        void  reset() { for (int k = 0; k < kModes; ++k) x1[k] = x0[k] = 0.0f; }
+        float tick(float F) {
+            float y = 0.0f;
+            for (int k = 0; k < n; ++k) {
+                const float xn = a1[k] * x1[k] + a2[k] * x0[k] + b[k] * F;
+                x0[k] = x1[k]; x1[k] = xn;
+                y += w[k] * xn;
+            }
+            return y;
+        }
+    } shellRing;
 
     // Noise bandpass filter states (stick tick / rim crack).
     double   nz1 = 0.0, nz2 = 0.0;
@@ -324,6 +343,11 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
 static inline void startStrike(DrumKitState* st) {
     double hardSec, softSec, force;
     contactRange(st->drum, hardSec, softSec, force);
+    if (st->drum == DrumKick || st->drum == DrumKick2) {
+        // a hard beater face: a contact about a third of felt's (set by ear)
+        const double k = 1.0 - 0.65 * (double)st->kickBeater;
+        hardSec *= k; softSec *= k;
+    }
     const double contact = softSec + (hardSec - softSec) * (double)st->velAmp;
     st->strikeLen   = std::max(1, (int)std::lround(contact * st->sampleRate));
     const double area = (st->strikeLen <= 1) ? 1.0 : 0.5 * (double)st->strikeLen;
@@ -507,6 +531,56 @@ static inline double renderResidual(DrumKitState* st, int n, const BiquadBP bp[]
     return y * rise;
 }
 
+// ---- Shells ----
+//
+// A drum's shell is a short cylinder, and it rings: its lowest modes are the ring's bending modes,
+// the circle flexing into an oval (n = 2), a rounded triangle (n = 3), and so on, at
+//
+//     f_n = c h / (2 pi a^2 sqrt 12) * n (n^2 - 1) / sqrt(n^2 + 1)
+//
+// for a thin ring of radius a, wall h and bending wave speed c (sqrt(E / rho)). The heads pull on
+// the bearing edge with every vibration, so the shell is driven by the head's motion, and a
+// rimshot's stick drives it through the hoop directly. What the material changes:
+//
+//   wood   (maple ~7 mm, c ~ 4000 m/s) a thick, lossy wall: a few modes, low and short (Q ~ 25):
+//          the warm "body" under the head;
+//   metal  (brass ~1.2 mm, c ~ 3400 m/s) a thin wall that barely loses anything (Q ~ 300, the
+//          lugs and heads being most of it): many modes up through the kHz, the ring of a metal
+//          snare.
+//
+// The modes' radiation grows with frequency (a ring's low modes mostly cancel themselves, like the
+// head's m >= 1 modes). Levels set by ear.
+
+static constexpr double kShellWoodC = 4000.0, kShellWoodH = 0.0070, kShellWoodQ = 25.0;
+static constexpr double kShellMetalC = 3400.0, kShellMetalH = 0.0012, kShellMetalQ = 300.0;
+static constexpr double kShellLevel   = 0.5;    // shell output against the body (set by ear)
+static constexpr double kShellRimDrive = 6.0;   // a rimshot's stick on the hoop, against the head's pull
+
+// metal: 0 = wood, 1 = metal (in between: a thinner, livelier wall)
+static void setupShellRing(DrumKitState* st, double radiusInch, double metal) {
+    DrumKitState::ShellRing& R = st->shellRing;
+    const double sr = st->sampleRate;
+    const double a  = radiusInch * 0.0254;
+    const double c  = kShellWoodC + (kShellMetalC - kShellWoodC) * metal;
+    const double h  = kShellWoodH * std::pow(kShellMetalH / kShellWoodH, metal);
+    const double Q  = kShellWoodQ * std::pow(kShellMetalQ / kShellWoodQ, metal);
+    const double base = c * h / (2.0 * M_PI * a * a * std::sqrt(12.0));
+    int k = 0;
+    for (int n = 2; k < DrumKitState::ShellRing::kModes; ++n) {
+        const double f = base * n * (n * n - 1.0) / std::sqrt(n * n + 1.0);
+        if (f > std::min(9000.0, 0.45 * sr)) break;
+        if (f < 40.0) continue;
+        const double w  = 2.0 * M_PI * f / sr;
+        const double r  = std::exp(-w / (2.0 * Q));
+        R.a1[k] = (float)(2.0 * r * std::cos(w));
+        R.a2[k] = (float)(-r * r);
+        R.b[k]  = (float)(2.0 * (1.0 - r) * std::sin(w));   // unit gain at resonance
+        R.w[k]  = (float)(f / (f + 600.0));                  // radiation
+        ++k;
+    }
+    R.n = k;
+}
+
 // ---- Snare ----
 //
 // A two-headed drum with wires on the bottom head, built from the physics in MembraneModes.hpp
@@ -568,6 +642,9 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     const float  tension = module->getParamValue(DrumKitParamItemSnareTension);
     const double wiresLv = mapLin(module->getParamValue(DrumKitParamItemSnareWires), 0.0, kSnareWireLevel);
     const double rho     = rimshot ? kSnareRimshotRho : std::max(0.02, std::min(0.9, 0.05 + 0.85 * pos + st->posJitter));
+    setupShellRing(st, 7.0, (double)module->getParamValue(DrumKitParamItemSnareShell));   // 14"
+    const float  shellGain = (float)(kShellLevel * kSnareBodyLevel * kOutScale) * level;
+    const float  rimDrive  = rimshot ? (float)kShellRimDrive : 0.0f;
 
     // --- mode tables ---
     Membrane::CoupledMode pair[2];
@@ -640,8 +717,9 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
             }
             const float hit = (float)(tick * level * kOutScale);
 
-            outL[base + i] = bL[i] * bodyGain + wire + hit;
-            outR[base + i] = bR[i] * bodyGain + wire + hit;
+            const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i]) + rimDrive * ex[i]) * shellGain;
+            outL[base + i] = bL[i] * bodyGain + wire + hit + shell;
+            outR[base + i] = bR[i] * bodyGain + wire + hit + shell;
             st->agePos++;
         }
     }
@@ -713,6 +791,8 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     const double t60  = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale;
     const double rho  = std::max(0.02, std::min(0.9, 0.05 + 0.85 * (double)module->getParamValue(DrumKitParamItemTomPosition) + st->posJitter));
     const double reso = mapExp(module->getParamValue(DrumKitParamItemTomReso), 0.75, 1.5);   // wr / wb
+    setupShellRing(st, size.radiusInch, 0.0);   // maple
+    const float shellGain = (float)(kShellLevel * kTomBodyLevel * kOutScale) * level;
 
     // --- mode table ---
     Membrane::CoupledMode pair[2];
@@ -767,8 +847,9 @@ static void renderTom(DrumKitState* st, Module* module, float level,
             }
             const float hit = (float)(tick * level * kOutScale
                                       + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
-            outL[base + i] = bL[i] * bodyGain + hit;
-            outR[base + i] = bR[i] * bodyGain + hit;
+            const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i])) * shellGain;
+            outL[base + i] = bL[i] * bodyGain + hit + shell;
+            outR[base + i] = bR[i] * bodyGain + hit + shell;
             st->agePos++;
         }
     }
@@ -839,9 +920,14 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
     const double bend    = spec.bend * (double)st->velAmp * (double)st->velAmp;
 
     const float    bodyGain = (float)(kKickBodyLevel * kOutScale) * level * kModalPanComp;
-    const BiquadBP slapBP   = makeBandpass(kKickSlapHz, 0.8, sr);
-    // Felt stiffens as it is crushed: the slap grows faster than the stroke.
-    const double   slapAmp  = kKickSlapLevel * (double)st->velAmp * (double)st->velAmp;
+    // Beater: felt (0) to hard plastic / wood (1). A harder face slaps brighter and louder; its
+    // shorter contact is in contactRange. Felt stiffens as it is crushed: the slap grows faster
+    // than the stroke.
+    const double   beater   = (double)st->kickBeater;
+    const BiquadBP slapBP   = makeBandpass(kKickSlapHz * (1.0 + 0.8 * beater), 0.8 + 0.6 * beater, sr);
+    const double   slapAmp  = kKickSlapLevel * (1.0 + 1.2 * beater) * (double)st->velAmp * (double)st->velAmp;
+    setupShellRing(st, st->drum == DrumKick2 ? 10.0 : 11.0, 0.0);   // 20" / 22" maple
+    const float    shellGain = (float)(kShellLevel * kKickBodyLevel * kOutScale) * level;
 
     BiquadBP residBP[DrumKitState::kResidualBands];
     double   residGain[DrumKitState::kResidualBands], residTau[DrumKitState::kResidualBands];
@@ -869,8 +955,9 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
             }
             const float hit = (float)(slap * level * kOutScale
                                       + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
-            outL[base + i] = bL[i] * bodyGain + hit;
-            outR[base + i] = bR[i] * bodyGain + hit;
+            const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i])) * shellGain;
+            outL[base + i] = bL[i] * bodyGain + hit + shell;
+            outR[base + i] = bR[i] * bodyGain + hit + shell;
             st->agePos++;
         }
     }
@@ -1705,6 +1792,7 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
         // (from the voice's own running noise generator, so renders stay deterministic)
         st->velAmp  = std::max(0.0f, std::min(1.0f, st->pendingVel * (1.0f + kHitVelJitter * lcgBipolar(st->rng))));
         st->posJitter = kHitPosJitter * lcgBipolar(st->rng);
+        st->kickBeater = module->getParamValue(DrumKitParamItemKickBeater);
         resetVoiceDSP(st);
 
         // A different drum on this voice (a steal) must not inherit the old one's ring.
@@ -1714,6 +1802,7 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
             st->wires.reset();
             st->cymbal.reset();
             st->shell.reset();
+            st->shellRing.reset();
             st->bankDrum = st->drum;
         }
         startStrike(st);

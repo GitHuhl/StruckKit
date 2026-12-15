@@ -45,6 +45,8 @@ enum ParamIndex {
    // --- Master (appended: the CLAP param id is the index) ---
    kParamVoices,         // polyphony: index into kVoiceCounts (10 / 16 / 20 / 32)
    kParamSympathy,       // coupling between the drums: none, 0.5 as a real kit rings (snare buzz, tom ring), 1 twice that
+   kParamSnareShell,     // snare shell: wood (maple) <-> metal (brass)
+   kParamKickBeater,     // kick beater face: felt <-> hard plastic / wood
    kParamCount
 };
 
@@ -95,6 +97,8 @@ static constexpr ParamSpec kParams[kParamCount] = {
    // Master (appended)
    {"Voices",         "voices",        "", 0.0f, 3.0f, 1.0f,   false, true },
    {"Sympathy",       "sympathy",      "", 0.0f, 1.0f, 0.5f,   false, false},
+   {"Snare Shell",    "snareShell",    "", 0.0f, 1.0f, 0.0f,   false, false},
+   {"Kick Beater",    "kickBeater",    "", 0.0f, 1.0f, 0.0f,   false, false},
 };
 
 // Polyphony choices for kParamVoices; the oldest voice is stolen beyond the count. 16 (the default)

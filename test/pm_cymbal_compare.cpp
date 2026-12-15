@@ -3,7 +3,7 @@
 // measures and reports.
 //
 // Usage:  pm-cymbal-compare [out-dir] [maxModes] [maxFreqHz]
-//         pm-cymbal-compare out-dir hats [halfGapMm] [closedGapMm] [tiltMm]
+//         pm-cymbal-compare out-dir hats [halfGapMm] [closedPressN] [tiltMm]
 //
 // For each model: modes used, real-time CPU cost of one ringing cymbal, and per time window the
 // level, spectral centroid and share above 6 kHz of a full-velocity crash. Each file plays the
@@ -128,11 +128,11 @@ static void report(const char* name, Stereo s, double cpuSec, int modes, double 
 
 // Hi-hats: closed, half-open and open, current model at the plugin's defaults (14", 1.09 mm,
 // Sizzle 0.6) and the shell model with a rigid bottom cymbal.
-static void hats(const std::string& dir, double halfGapMm, double closedGapMm, double tiltMm) {
+static void hats(const std::string& dir, double halfGapMm, double closedPressN, double tiltMm) {
    const double contact = 0.00005;   // tip on bronze, hard
    struct State { const char* name; double curGap, curT60, shellGap; };
    const State states[3] = {
-      { "closed", 0.0, 0.12, closedGapMm },
+      { "closed", 0.0, 0.12, 0.0 },
       { "half",   0.05 + 1.2 * 0.4, 1.5, halfGapMm },
       { "open",   50.0, 4.0, 20.0 },
    };
@@ -150,6 +150,7 @@ static void hats(const std::string& dir, double halfGapMm, double closedGapMm, d
          ShellCymbal c; c.setSampleRate(kSR);
          ShellCymbal::Config cf; cf.hat = true; cf.diameterInch = 14.0; cf.thicknessMm = 1.088; cf.lossFactor = 0.0003;
          cf.maxT60 = 4.0; cf.domeRise = 0.08; cf.strikeRadius = 0.7; cf.seed = 37; cf.hatGapMm = st.shellGap; cf.hatTiltMm = tiltMm;
+         if (std::string(st.name) == "closed") cf.hatPressN = closedPressN;
          cf.tipMass = 0.03; cf.maxStickSpeed = 7.0;
          c.configure(cf);
          double cpu; Stereo s = renderHits(c, [&](ShellCymbal& m, float v) { m.settle(); m.strike(v, contact); }, cpu);
@@ -164,7 +165,7 @@ static void hats(const std::string& dir, double halfGapMm, double closedGapMm, d
 
 int main(int argc, char** argv) {
    if (argc > 2 && std::string(argv[2]) == "hats") {
-      hats(argv[1], argc > 3 ? std::atof(argv[3]) : 0.3, argc > 4 ? std::atof(argv[4]) : -0.1,
+      hats(argv[1], argc > 3 ? std::atof(argv[3]) : 0.3, argc > 4 ? std::atof(argv[4]) : 60.0,
            argc > 5 ? std::atof(argv[5]) : 0.3);
       return 0;
    }

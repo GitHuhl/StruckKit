@@ -441,6 +441,8 @@ enum DrumKitParamItem : NSUInteger {
    DrumKitParamItemPercDecay,     // ring: short <-> long
    // --- Kit ---
    DrumKitParamItemSympathy,      // coupling between the drums: 0 none, 0.5 as a real kit rings, 1 twice that
+   DrumKitParamItemSnareShell,    // snare shell: wood (maple) <-> metal (brass)
+   DrumKitParamItemKickBeater,    // kick beater face: felt <-> hard plastic / wood
 };
 
 // Per-parameter constants (portable): the source for CLAP clap_param_info generation.

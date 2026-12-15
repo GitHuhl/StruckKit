@@ -31,7 +31,7 @@ static constexpr const char* kPresetSchema = "struckkit.preset";
 
 // Emit modules in this order; every module in kPresetKeys must appear here.
 static constexpr const char* kPresetModuleOrder[] = {
-   "Master", "Crash", "Snare", "Toms", "Hats", "HandDrums", "Percussion",
+   "Master", "Crash", "Kick", "Snare", "Toms", "Hats", "HandDrums", "Percussion",
 };
 
 inline std::string jsonEscape(const std::string& s)

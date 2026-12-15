@@ -40,6 +40,7 @@
 #define ShellCymbal_hpp
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class ShellCymbal {
@@ -93,8 +94,16 @@ public:
     // Stroke over and the last process() call's output stayed below `threshold`.
     bool   isQuiet(float threshold = 1.0e-6f) const { return mStrikePos < 0 && mLastPeak < threshold; }
 
-    int    modeCount() const { return mCount; }
-    double topFrequency() const { return mTopHz; }
+    int    modeCount() const { return mT ? mT->mCount : 0; }
+    double topFrequency() const { return mT ? mT->mTopHz : 0.0; }
+
+    // Build (or find) the tables for this config and rate ahead of time, e.g. when a knob moves or
+    // the sample rate is set, so a later note-on only resets state. Returns true when ready.
+    static bool prewarm(const Config& c, double sampleRate);
+    // How many table sets have been built since the program started (cache misses), and how long
+    // the last one took (ms): for performance tooling.
+    static long   buildCount();
+    static double lastBuildMs();
     double strain() const { return mLastStrain; }   // |e|, for inspection
     double maxRimMm() const { return mMaxRim * 1e3; } // largest rim displacement seen at a contact
     long   impacts() const { return mImpacts; }
@@ -110,10 +119,6 @@ private:
     Config mConfig;
     bool   mConfigured = false;
 
-    int    mCount = 0, mPadded = 0;
-    int    mNTop = 0;                     // modes [0, mNTop) are the (top) cymbal, the rest the hat's bottom
-    double mTopHz = 0.0;
-    // per mode (structure of arrays, fixed and aligned so the per-sample loops vectorise)
 public:
     static constexpr int kMaxModes = 4096;
     #ifndef SHELL_CONTACTS
@@ -121,19 +126,44 @@ public:
 #endif
     static constexpr int kContacts = SHELL_CONTACTS;
 private:
+    struct Sparse { std::vector<int> idx; std::vector<float> g; double G = 0.0; double c = 0.0; };
+    // Everything fixed by the config and sample rate: built once, shared read-only by every voice
+    // with the same settings (see acquire).
+    struct Tables {
+        int    mCount = 0, mPadded = 0;
+        int    mNTop = 0;                 // modes [0, mNTop) are the (top) cymbal, the rest the hat's bottom
+        double mTopHz = 0.0;
+        // per mode (structure of arrays, fixed and aligned so the per-sample loops vectorise)
+        alignas(32) float mA1[kMaxModes] = {}, mA2[kMaxModes] = {}, mC[kMaxModes] = {};  // x[n+1] = A1 x[n] + A2 x[n-1] + C F[n]
+        alignas(32) float mStrike[kMaxModes] = {};                                      // phi_k at the strike point
+        alignas(32) float mAk[kMaxModes] = {}, mBk[kMaxModes] = {};                     // stretch coupling
+        alignas(32) float mOutL[kMaxModes] = {}, mOutR[kMaxModes] = {};                 // velocity -> output
+        float  mKbMin = -1.0e30f, mKbMax = 1.0e30f;   // stability clamp on the stretch stiffness
+        double mTwoC = 0.0;               // 2 C (N/m^2 * m^2 = N.m): force scale of the stretch
+        // hi-hat contact: per mode, rim and rim-slip shape on cos(m theta) / sin(m theta); modes grouped by m
+        alignas(32) float mRc[kMaxModes] = {}, mRs[kMaxModes] = {}, mSc[kMaxModes] = {}, mSs[kMaxModes] = {};
+        std::vector<int>   mSegB, mSegE, mSegM;                     // groups: [begin, end), m
+        std::vector<float> mSegCos[kContacts], mSegSin[kContacts];  // cos / sin(m theta_j) per group (padded to 8)
+        double mGt[kContacts] = {};                                 // sum_k c_k slip_jk^2
+        Sparse mClutch[3];                // felt clutch: up-down (m = 0 modes), tilt about x and y (m = 1)
+        double mGapTarget[kContacts] = {};
+        double mG[kContacts][kContacts] = {};   // sum_k c_k rim_jk rim_ik: displacement per N
+        double mDL[kContacts] = {}, mDR[kContacts] = {};   // sum_k c_k rim_jk out_k: output per N
+        double mDA[kContacts] = {};       // sum_k c_k rim_jk a_k: L per N
+        double mHertzK = 0.0, mHuntCrossley = 0.0;
+    };
+    static constexpr size_t kCacheSize = 24;
+    static std::shared_ptr<const Tables> build(const Config& c, double sampleRate);
+    static std::shared_ptr<const Tables> acquire(const Config& c, double sampleRate);
+    std::shared_ptr<const Tables> mT;
+
     template <bool kHat> void run(float* outL, float* outR, int n);
     void solveContacts(const float wFree[kContacts], float F[kContacts]);
-    alignas(32) float mA1[kMaxModes] = {}, mA2[kMaxModes] = {}, mC[kMaxModes] = {};  // x[n+1] = A1 x[n] + A2 x[n-1] + C F[n]
     alignas(32) float mX1[kMaxModes] = {}, mX0[kMaxModes] = {};                     // x[n], x[n-1] (metres)
-    alignas(32) float mStrike[kMaxModes] = {};                                      // phi_k at the strike point
-    alignas(32) float mAk[kMaxModes] = {}, mBk[kMaxModes] = {};                     // stretch coupling
-    alignas(32) float mOutL[kMaxModes] = {}, mOutR[kMaxModes] = {};                 // velocity -> output
     bool   mSavOn = false;                // the auxiliary stretch E is live (strong path)
     double mSavE = 0.0;                   // E at the last half step
     long   mStrongSamples = 0;            // samples run on the conservative update (introspection)
     float  strikeForceAt(int pos) const;
-    float  mKbMin = -1.0e30f, mKbMax = 1.0e30f;   // stability clamp on the stretch stiffness
-    double mTwoC = 0.0;                   // 2 C (N/m^2 * m^2 = N.m): force scale of the stretch
 
     // stroke
     int    mStrikePos = -1, mStrikeLen = 1;
@@ -142,28 +172,16 @@ private:
     float  mNextL = 0.0f, mNextP = 0.0f;  // stretch sums of the latest x, for the next sample
     float  mLastPeak = 0.0f;              // largest |output| of the last process() call
 
-    // hi-hat contact
-    // per mode: rim and rim-slip shape on cos(m theta) / sin(m theta); modes grouped by m
-    alignas(32) float mRc[kMaxModes] = {}, mRs[kMaxModes] = {}, mSc[kMaxModes] = {}, mSs[kMaxModes] = {};
-    std::vector<int>   mSegB, mSegE, mSegM;                   // groups: [begin, end), m
-    std::vector<float> mSegCos[kContacts], mSegSin[kContacts];  // cos / sin(m theta_j) per group
+    // hi-hat contact, this voice's own state
     std::vector<float> mSegRC, mSegRS, mSegSC1, mSegSS1, mSegSC0, mSegSS0;   // scratch, per group
     alignas(32) float mPu[kMaxModes] = {}, mPv[kMaxModes] = {};   // scratch: rim products per mode
     float segDot(const float* c, const float* s, const float* C, const float* S) const;
     void segAdd(const float* u, const float* v, float* C, float* S) const;
     void segSums(const float* c, const float* s, const float* x, float* C, float* S) const;
-    double mGt[kContacts] = {};                           // sum_k c_k slip_jk^2
     double mPrevSlipPos[kContacts] = {};                  // slip coordinate at the end of last sample
-    // felt clutch at the centre: up-down (m = 0 modes) and tilt about two axes (m = 1 modes)
-    struct Sparse { std::vector<int> idx; std::vector<float> g; double G = 0.0; double prev = 0.0; double c = 0.0; };
-    Sparse mClutch[3];
+    double mClutchPrev[3] = {};                           // each clutch coordinate at the last sample
     double mGap[kContacts] = {};                          // m, current (settle() ramps it)
-    double mGapTarget[kContacts] = {};
-    double mG[kContacts][kContacts] = {};                 // sum_k c_k rim_jk rim_ik: displacement per N
-    double mDL[kContacts] = {}, mDR[kContacts] = {};      // sum_k c_k rim_jk out_k: output per N
-    double mDA[kContacts] = {};                           // sum_k c_k rim_jk a_k: L per N
     double mPrevPen[kContacts] = {};                      // penetration last sample (m)
-    double mHertzK = 0.0, mHuntCrossley = 0.0;
     double mMaxRim = 0.0;
     long   mContactOn = 0, mContactSamples = 0, mImpacts = 0;
     bool   mWasInContact = false;

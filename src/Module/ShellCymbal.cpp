@@ -406,6 +406,8 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
                 Rim[j][k]  = T.mRc[k] * T.mSegCos[j][q] + T.mRs[k] * T.mSegSin[j][q];
                 Slip[j][k] = T.mSc[k] * T.mSegCos[j][q] + T.mSs[k] * T.mSegSin[j][q];
             }
+    for (int j = 0; j < kContacts; ++j)
+        for (int k = 0; k < T.mCount && bottom; ++k) { T.mRim[j][k] = Rim[j][k]; T.mSlip[j][k] = Slip[j][k]; }
     for (int j = 0; j < kContacts; ++j) {
         T.mGt[j] = 0.0;
         for (int k = 0; k < T.mCount; ++k) T.mGt[j] += (double)T.mC[k] * Slip[j][k] * Slip[j][k];
@@ -640,6 +642,70 @@ static inline void stepModes(int N, float Fs, float kA, float kB,
         }
 }
 
+// The explicit step (as stepModes) and the rim's height at every contact point of the new
+// positions, summed in the same pass (8 points x 8 lanes of register accumulators).
+static inline void stepModesRim(int N, float Fs, float kA, float kB,
+                                const float* __restrict a1, const float* __restrict a2, const float* __restrict cc,
+                                const float* __restrict sk, const float* __restrict ak, const float* __restrict bk,
+                                const float* __restrict oL, const float* __restrict oR,
+                                const float (* __restrict rim)[ShellCymbal::kMaxModes],
+                                float* __restrict x1, float* __restrict x0,
+                                float* __restrict accOL, float* __restrict accOR, float* __restrict accL,
+                                float* __restrict accP, float (* __restrict accW)[8]) {
+    constexpr int J = ShellCymbal::kContacts;
+    for (int i = 0; i < N; i += 8)
+        for (int l = 0; l < 8; ++l) {
+            const int k = i + l;
+            const float x  = x1[k];
+            const float F  = Fs * sk[k] + kA * ak[k] + kB * bk[k] * x;
+            const float xn = a1[k] * x + a2[k] * x0[k] + cc[k] * F;
+            x0[k] = x;
+            x1[k] = xn;
+            const float v = xn - x;
+            accOL[l] += v * oL[k];
+            accOR[l] += v * oR[k];
+            accL[l]  += ak[k] * xn;
+            accP[l]  += bk[k] * xn * xn;
+            for (int j = 0; j < J; ++j) accW[j][l] += rim[j][k] * xn;
+        }
+}
+
+// sum_k s_k x1_k and sum_k s_k x0_k (one contact point's slip, now and a sample ago)
+static inline void dot2(int N, const float* __restrict s, const float* __restrict x1, const float* __restrict x0,
+                        double& q1, double& q0) {
+    float a[8] = {}, b[8] = {};
+    for (int i = 0; i < N; i += 8)
+        for (int l = 0; l < 8; ++l) { a[l] += s[i + l] * x1[i + l]; b[l] += s[i + l] * x0[i + l]; }
+    q1 = q0 = 0.0;
+    for (int l = 0; l < 8; ++l) { q1 += a[l]; q0 += b[l]; }
+}
+
+// f_k += g r_k (one contact point's force shape into the per-mode force)
+static inline void axpy(int N, float g, const float* __restrict r, float* __restrict f) {
+    for (int k = 0; k < N; ++k) f[k] += g * r[k];
+}
+
+// Apply the per-mode contact force f: position, output, and the stretch sums of the corrected x.
+static inline void applyForce(int N, const float* __restrict f, const float* __restrict cc,
+                              const float* __restrict oL, const float* __restrict oR,
+                              const float* __restrict ak, const float* __restrict bk,
+                              float* __restrict x1, float* __restrict acc) {
+    float a0[8] = {}, a1[8] = {}, a2[8] = {}, a3[8] = {};
+    for (int i = 0; i < N; i += 8)
+        for (int l = 0; l < 8; ++l) {
+            const int k = i + l;
+            const float d = cc[k] * f[k];
+            const float xn = x1[k] + d;
+            x1[k] = xn;
+            a0[l] += d * oL[k];
+            a1[l] += d * oR[k];
+            a2[l] += ak[k] * xn;
+            a3[l] += bk[k] * xn * xn;
+        }
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
+    for (int l = 0; l < 8; ++l) { acc[0] += a0[l]; acc[1] += a1[l]; acc[2] += a2[l]; acc[3] += a3[l]; }
+}
+
 // The contact and friction forces of one group of equal m applied to its modes (see stepModes for
 // why a function of its own): position, output, and stretch sums of the corrected positions.
 static inline void applyContact(int b, int e, float nC, float nS, float tC, float tS,
@@ -694,6 +760,7 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         const float kB = std::min(T.mKbMax, std::max(T.mKbMin, kBraw));
 
         float accOL[8] = {}, accOR[8] = {}, accL[8] = {}, accP[8] = {};
+        alignas(32) float accW[kContacts][8] = {};
         // Strong stretch (a thin crash hit hard): the explicit update below goes unstable once the
         // tension stiffens the top modes past what it can hold, so while the stretch is within
         // half of that limit, switch to the energy-stable form. V = C(e^2 - L^2), e = L + P.
@@ -748,25 +815,24 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                 }
             ++mStrongSamples;
         } else if (kHat) {
-            // as below, and each mode's rim products (rim cos / sin coefficient x new position),
-            // written out here while vectorised, for the grouped sums
-            stepModes<true>(N, Fs, kA, kB, a1, a2, cc, sk, ak, bk, oL, oR, T.mRc, T.mRs,
-                            x1, x0, mPu, mPv, accOL, accOR, accL, accP);
+            // as below, and the rim's height at every contact point, in the same pass
+            stepModesRim(N, Fs, kA, kB, a1, a2, cc, sk, ak, bk, oL, oR, T.mRim,
+                         x1, x0, accOL, accOR, accL, accP, accW);
         } else {
             stepModes<false>(N, Fs, kA, kB, a1, a2, cc, sk, ak, bk, oL, oR, nullptr, nullptr,
                              x1, x0, nullptr, nullptr, accOL, accOR, accL, accP);
         }
-        const int nSeg = (int)T.mSegB.size();
-        if (kHat)   // the rim's cos / sin components, one pass over the modes grouped by m
-            segAdd(mPu, mPv, mSegRC.data(), mSegRS.data());
         mNextL = 0.0f; mNextP = 0.0f;
         for (int l = 0; l < 8; ++l) { mNextL += accL[l]; mNextP += accP[l]; }
 
         float corrL = 0.0f, corrR = 0.0f;
         if (kHat) {
             float w[kContacts] = {}, Fc[kContacts];
-            for (int j = 0; j < kContacts; ++j)
-                w[j] = segDot(T.mSegCos[j].data(), T.mSegSin[j].data(), mSegRC.data(), mSegRS.data());
+            for (int j = 0; j < kContacts; ++j) {
+                float a = 0.0f;
+                for (int l = 0; l < 8; ++l) a += accW[j][l];
+                w[j] = a;
+            }
             for (int j = 0; j < kContacts; ++j) mMaxRim = std::max(mMaxRim, (double)std::fabs(w[j]));
             solveContacts(w, Fc);
             ++mContactSamples;
@@ -781,13 +847,11 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                 // F = -c v / (1 + c G / dt), capped at mu N.
                 float Ft[kContacts] = {};
                 const double dt = 1.0 / mSampleRate;
-                segSums(T.mSc, T.mSs, x1, mSegSC1.data(), mSegSS1.data());
-                segSums(T.mSc, T.mSs, x0, mSegSC0.data(), mSegSS0.data());
+                // (only the points actually touching: usually one or two of them)
                 for (int j = 0; j < kContacts; ++j) {
                     if (Fc[j] <= 0.0f) continue;
-                    const float* cj = T.mSegCos[j].data(); const float* sj = T.mSegSin[j].data();
-                    const double qf = segDot(cj, sj, mSegSC1.data(), mSegSS1.data());
-                    const double qn = segDot(cj, sj, mSegSC0.data(), mSegSS0.data());
+                    double qf, qn;
+                    dot2(N, T.mSlip[j], x1, x0, qf, qn);
                     const double cap = kFriction * (double)Fc[j];
                     const double c   = cap / kSlipEps;
                     const double v   = (qf - qn) / dt;
@@ -796,23 +860,18 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                     mSumN += Fc[j]; mSumT += std::fabs(Ft[j]);
                 }
                 // Apply both: the contact pushes the rim up (away from the bottom cymbal), friction
-                // along its slip; correct every mode's new position, the output and the stretch sums.
-                // Each group's share of the point forces (cos / sin components), then one pass:
+                // along its slip. The per-mode force from the touching points, then one pass:
                 // correct every mode's new position, the output, and the stretch sums.
-                float dL = 0.0f, dR = 0.0f, cLs = 0.0f, cPs = 0.0f;
-                const float* __restrict rc = T.mRc; const float* __restrict rs = T.mRs;
-                const float* __restrict sc = T.mSc; const float* __restrict ssn = T.mSs;
-                for (int q = 0; q < nSeg; ++q) {
-                    float nC = 0.0f, nS = 0.0f, tC = 0.0f, tS = 0.0f;
-                    for (int j = 0; j < kContacts; ++j) {
-                        const float cj = T.mSegCos[j][q], sj = T.mSegSin[j][q];
-                        nC += Fc[j] * cj; nS += Fc[j] * sj;
-                        tC += Ft[j] * cj; tS += Ft[j] * sj;
-                    }
-                    float acc4[4];
-                    applyContact(T.mSegB[q], T.mSegE[q], nC, nS, tC, tS, cc, rc, rs, sc, ssn, oL, oR, ak, bk, x1, acc4);
-                    dL += acc4[0]; dR += acc4[1]; cLs += acc4[2]; cPs += acc4[3];
+                float* f = mPu;
+                std::fill_n(f, N, 0.0f);
+                for (int j = 0; j < kContacts; ++j) {
+                    if (Fc[j] <= 0.0f) continue;
+                    axpy(N, -Fc[j], T.mRim[j], f);
+                    if (Ft[j] != 0.0f) axpy(N, Ft[j], T.mSlip[j], f);
                 }
+                float acc4[4];
+                applyForce(N, f, cc, oL, oR, ak, bk, x1, acc4);
+                const float dL = acc4[0], dR = acc4[1], cLs = acc4[2], cPs = acc4[3];
                 corrL += dL; corrR += dR;
                 mNextL = cLs; mNextP = cPs;
             }

@@ -67,13 +67,23 @@ void ShellCymbal::setSampleRate(double sr) {
     if (mConfigured) rebuild();
 }
 
+bool ShellCymbal::Config::operator==(const Config& o) const {
+    return diameterInch == o.diameterInch && thicknessMm == o.thicknessMm && domeRise == o.domeRise
+        && lossFactor == o.lossFactor && maxT60 == o.maxT60 && strikeRadius == o.strikeRadius
+        && maxFreq == o.maxFreq && maxModes == o.maxModes && nonlinear == o.nonlinear && seed == o.seed
+        && tipMass == o.tipMass && maxStickSpeed == o.maxStickSpeed && hat == o.hat
+        && hatGapMm == o.hatGapMm && hatTiltMm == o.hatTiltMm;
+}
+
 void ShellCymbal::configure(const Config& c) {
+    if (mConfigured && c == mConfig) return;
     mConfig = c;
     mConfigured = true;
     rebuild();
 }
 
 void ShellCymbal::reset() {
+    mLastPeak = 0.0f;
     mNextL = mNextP = 0.0f;
     for (int j = 0; j < kContacts; ++j) { mGap[j] = mGapTarget[j]; mPrevPen[j] = 0.0; mPrevSlipPos[j] = 0.0; }
     for (Sparse& sp : mClutch) sp.prev = 0.0;
@@ -261,6 +271,19 @@ void ShellCymbal::rebuild() {
     mHuntCrossley = kHuntCrossley;
     reset();
     mTwoC = c.nonlinear ? 2.0 * kInPlaneFactor * kYoung * h * A / (4.0 * (1.0 - kPoisson)) : 0.0;
+    // Stability bound on the stretch stiffness. The tension term adds 2C*2(L+P)*b_k to each mode's
+    // stiffness; at very large amplitude (a thin crash hit hard) that pushes the stiffest modes past
+    // what the explicit update can hold (|a1'| < 1 + r^2) and it diverges. A real cymbal's highest
+    // modes are no stiffer than the sheet can carry before it yields, so clamping the stretch
+    // gain there is a stand-in for that, and inaudible below it.
+    mKbMin = -1.0e30f; mKbMax = 1.0e30f;
+    for (int k = 0; k < mCount; ++k) {
+        const double cb = (double)mC[k] * mBk[k];
+        if (cb <= 0.0) continue;
+        const double r2 = -(double)mA2[k];
+        mKbMin = std::max(mKbMin, (float)(-0.9 * (1.0 + r2 + mA1[k]) / cb));
+        mKbMax = std::min(mKbMax, (float)( 0.9 * (1.0 + r2 - mA1[k]) / cb));
+    }
 }
 
 void ShellCymbal::strike(float velocity, double contactSec) {
@@ -274,7 +297,16 @@ void ShellCymbal::strike(float velocity, double contactSec) {
 }
 
 void ShellCymbal::process(float* outL, float* outR, int n) {
+    if (!mConfigured) {
+        std::fill_n(outL, n, 0.0f);
+        std::fill_n(outR, n, 0.0f);
+        mLastPeak = 0.0f;
+        return;
+    }
     if (mConfig.hat) run<true>(outL, outR, n); else run<false>(outL, outR, n);
+    float pk = 0.0f;
+    for (int i = 0; i < n; ++i) pk = std::max(pk, std::max(std::fabs(outL[i]), std::fabs(outR[i])));
+    mLastPeak = pk;
 }
 
 void ShellCymbal::settle() {
@@ -330,6 +362,13 @@ void ShellCymbal::solveContacts(const float wFree[kContacts], float F[kContacts]
     }
 }
 
+float ShellCymbal::strikeForceAt(int pos) const {
+    if (pos < 0) return 0.0f;
+    const int L = mStrikeLen;
+    const double w = (L <= 1) ? 1.0 : 0.5 * (1.0 - std::cos(2.0 * M_PI * (pos + 0.5) / L));
+    return (float)(mStrikeForce * w);
+}
+
 template <bool kHat>
 void ShellCymbal::run(float* outL, float* outR, int n) {
 #ifdef SHELL_FTZ
@@ -347,13 +386,8 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
 
     for (int s = 0; s < n; ++s) {
         // stick force this sample
-        float Fs = 0.0f;
-        if (mStrikePos >= 0) {
-            const int L = mStrikeLen;
-            const double w = (L <= 1) ? 1.0 : 0.5 * (1.0 - std::cos(2.0 * M_PI * (mStrikePos + 0.5) / L));
-            Fs = (float)(mStrikeForce * w);
-            if (++mStrikePos >= L) mStrikePos = -1;
-        }
+        const float Fs = strikeForceAt(mStrikePos);
+        if (mStrikePos >= 0 && ++mStrikePos >= mStrikeLen) mStrikePos = -1;
 
         // stretch at x[n]: L = sum a_k x_k, P = sum b_k x_k^2, summed in the previous sample's
         // update pass (one pass over the modes per sample, not two).
@@ -361,10 +395,54 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         mLastStrain = (double)(sL + sP);
         // f_k = -2C [ P a_k + 2 (L + P) b_k x_k ]
         const float kA = nl ? (float)(-mTwoC) * sP : 0.0f;
-        const float kB = nl ? (float)(-mTwoC) * 2.0f * (sL + sP) : 0.0f;
+        const float kBraw = nl ? (float)(-mTwoC) * 2.0f * (sL + sP) : 0.0f;
+        // (hats keep the explicit update; there the clamp is the guard)
+        const float kB = std::min(mKbMax, std::max(mKbMin, kBraw));
 
         float accOL[8] = {}, accOR[8] = {}, accL[8] = {}, accP[8] = {};
         float accW[kContacts][8] = {};
+        // Strong stretch (a thin crash hit hard): the explicit update below goes unstable once the
+        // tension stiffens the top modes past what it can hold, so while the stretch is within
+        // half of that limit of it, switch to the energy-conserving form. V = C(e^2 - L^2),
+        // e = L + P: the e^2 part is taken as -C (e[n+1] + e[n-1]) grad e(x[n]) with e[n+-1]
+        // linearised about x[n] (the standard conservative scheme for a tension nonlinearity,
+        // stable at any amplitude), implicit along the one direction g = grad e and solved
+        // exactly (Sherman-Morrison); the -L^2 part is linear and stays explicit. It costs a
+        // second pass over the modes, so only the loud first moments pay for it.
+        const bool strong = nl && (kBraw < 0.5f * mKbMin || kBraw > 0.5f * mKbMax);
+        if (!kHat && strong) {
+            const float Cc = (float)(0.5 * mTwoC);
+            const float kL = (float)mTwoC * sL;           // +2 C L a_k
+            float accD[8] = {}, accG[8] = {};
+            for (int i = 0; i < N; i += 8)
+                for (int l = 0; l < 8; ++l) {
+                    const int k = i + l;
+                    const float x  = x1[k];
+                    const float g  = ak[k] + 2.0f * bk[k] * x;
+                    const float xf = a1[k] * x + a2[k] * x0[k] + cc[k] * (Fs * sk[k] + kL * ak[k]);
+                    accD[l] += cc[k] * g * g;
+                    accG[l] += g * (xf + x0[k] - 2.0f * x);
+                    x0[k] = xf;                           // x[n-1] is no longer needed
+                }
+            float D = 0.0f, G = 0.0f;
+            for (int l = 0; l < 8; ++l) { D += accD[l]; G += accG[l]; }
+            const float Z = -Cc * (2.0f * (sL + sP) + G) / (1.0f + Cc * D);
+            for (int i = 0; i < N; i += 8)
+                for (int l = 0; l < 8; ++l) {
+                    const int k = i + l;
+                    const float x  = x1[k];
+                    const float g  = ak[k] + 2.0f * bk[k] * x;
+                    const float xn = x0[k] + Z * cc[k] * g;
+                    x0[k] = x;
+                    x1[k] = xn;
+                    const float v = xn - x;
+                    accOL[l] += v * oL[k];
+                    accOR[l] += v * oR[k];
+                    accL[l]  += ak[k] * xn;
+                    accP[l]  += bk[k] * xn * xn;
+                }
+            ++mStrongSamples;
+        } else
         for (int i = 0; i < N; i += 8)
             for (int l = 0; l < 8; ++l) {
                 const int k = i + l;

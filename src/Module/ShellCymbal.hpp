@@ -65,6 +65,9 @@ public:
         bool   hat           = false;
         double hatGapMm      = 20.0;     // rest gap rim -> bottom; < 0 = pressed together
         double hatTiltMm     = 0.3;      // the clutch's tilt: the gap varies by +- this around the rim
+        // Closed: the pedal presses the rims together with this force (N); > 0 replaces the gap
+        // and the point contacts with a line contact all round the rim (see rebuild).
+        double hatPressN     = 0.0;
 
         bool operator==(const Config& o) const;
     };
@@ -103,6 +106,7 @@ private:
     bool   mConfigured = false;
 
     int    mCount = 0, mPadded = 0;
+    int    mNTop = 0;                     // modes [0, mNTop) are the (top) cymbal, the rest the hat's bottom
     double mTopHz = 0.0;
     // per mode (structure of arrays, fixed and aligned so the per-sample loops vectorise)
 public:

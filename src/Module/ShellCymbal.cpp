@@ -45,6 +45,23 @@ constexpr double kSlipEps     = 1.0e-3;  // m/s
 constexpr double kClutchTrans = 30.0;    // N s / m
 constexpr double kClutchTilt  = 0.02;    // N m s / rad
 constexpr double kHuntCrossley = 2.0;    // s/m
+// Closed hat line contact: normal micro-impact loss per unit line load (s/m, set by ear).
+constexpr double kLineNormalLoss = 0.5;
+// Under the line load most of the rim sticks and only part of it slips (partial slip), so the
+// friction acts as a softer dashpot than the point contacts' kSlipEps (set by ear, so a pressed
+// hat dies in ~0.1 s as a closed hat does).
+constexpr double kLineSlipEps    = 6.7e-3;   // m/s
+// Bottom hat cymbal (estimates): thickness relative to the top, how far up its modes go, how
+// much it radiates past the top cymbal, and how many resonators it takes from the budget.
+constexpr double kBottomThick     = 1.25;
+constexpr double kBottomMaxHz     = 12000.0;
+constexpr double kBottomRadiation = 0.6;
+constexpr int    kBottomBudget    = 1024;
+// Top hat cymbal on its clutch (estimates): the lift against the foot on the pedal spring, the
+// rocking on the clutch felts, and how damped the felt leaves them.
+constexpr double kRigidLiftHz = 30.0;
+constexpr double kRigidTiltHz = 60.0;
+constexpr double kRigidQ      = 2.0;
 
 inline uint32_t hashMode(uint32_t seed, int m, int n) {
     uint32_t h = seed * 0x9E3779B1u ^ (uint32_t)(m * 0x85EBCA77u) ^ (uint32_t)(n * 0xC2B2AE3Du);
@@ -72,7 +89,7 @@ bool ShellCymbal::Config::operator==(const Config& o) const {
         && lossFactor == o.lossFactor && maxT60 == o.maxT60 && strikeRadius == o.strikeRadius
         && maxFreq == o.maxFreq && maxModes == o.maxModes && nonlinear == o.nonlinear && seed == o.seed
         && tipMass == o.tipMass && maxStickSpeed == o.maxStickSpeed && hat == o.hat
-        && hatGapMm == o.hatGapMm && hatTiltMm == o.hatTiltMm;
+        && hatGapMm == o.hatGapMm && hatTiltMm == o.hatTiltMm && hatPressN == o.hatPressN;
 }
 
 void ShellCymbal::configure(const Config& c) {
@@ -102,107 +119,170 @@ void ShellCymbal::rebuild() {
     const double Rc  = a / (2.0 * c.domeRise);
     const double fRing = kSheetSpeed / (2.0 * M_PI * Rc);
     const double fMax  = std::min(c.maxFreq, 0.45 * mSampleRate);
-    const double fRad  = kRadiationKa * kSpeedOfSound / (2.0 * M_PI * a);
     const double dt    = 1.0 / mSampleRate;
-    const double mass  = kDensity * h * a * a;                 // modal mass, every mode
 
-    auto freqOf = [&](int m, int n, double lam) {
-        const double fp = cp * lam * lam;
-        const double nn = (double)(n + 1);
-        const double g  = nn * nn / (nn * nn + 0.25 * m * m);
-        return std::sqrt(fp * fp + g * fRing * fRing);
-    };
 
     struct Cand { double f; int m; int n; double lam; int table; };
-    std::vector<Cand> all;
-    for (int k = 0; k < kPlateModeCount; ++k) {
-        const PlateModeIndex& p = kPlateModes[k];
-        const double f = freqOf(p.m, p.n, p.lam);
-        if (f < fMax) all.push_back({ f, p.m, p.n, p.lam, k });
-    }
-    for (int m = 0; ; ++m) {
-        bool any = false;
-        for (int n = 0; ; ++n) {
-            const double lam = Plate::wkbLambda(m, n);
-            if (lam < kPlateTableLamMax) continue;
-            const double f = freqOf(m, n, lam);
-            if (f >= fMax) break;
-            all.push_back({ f, m, n, lam, -1 });
-            any = true;
+    // Every mode of a plate below fTop, frequency-sorted. cpX / fRingX: that plate's bending and
+    // ring constants.
+    auto collect = [&](double cpX, double fRingX, double fTop) {
+        auto fOf = [&](int m, int n, double lam) {
+            const double fp = cpX * lam * lam;
+            const double nn = (double)(n + 1);
+            const double g  = nn * nn / (nn * nn + 0.25 * m * m);
+            return std::sqrt(fp * fp + g * fRingX * fRingX);
+        };
+        std::vector<Cand> v;
+        for (int k = 0; k < kPlateModeCount; ++k) {
+            const PlateModeIndex& p = kPlateModes[k];
+            const double f = fOf(p.m, p.n, p.lam);
+            if (f < fTop) v.push_back({ f, p.m, p.n, p.lam, k });
         }
-        if (!any && (double)m > kPlateTableLamMax) break;
-    }
-    std::sort(all.begin(), all.end(), [](const Cand& x, const Cand& y) { return x.f < y.f; });
+        for (int m = 0; ; ++m) {
+            bool any = false;
+            for (int n = 0; ; ++n) {
+                const double lam = Plate::wkbLambda(m, n);
+                if (lam < kPlateTableLamMax) continue;
+                const double f = fOf(m, n, lam);
+                if (f >= fTop) break;
+                v.push_back({ f, m, n, lam, -1 });
+                any = true;
+            }
+            if (!any && (double)m > kPlateTableLamMax) break;
+        }
+        std::sort(v.begin(), v.end(), [](const Cand& x, const Cand& y) { return x.f < y.f; });
+        return v;
+    };
+    const std::vector<Cand> all = collect(cp, fRing, fMax);
+    const bool pressed = c.hat && c.hatPressN > 0.0;
+    const bool bottom  = c.hat && !pressed;   // a free bottom cymbal only matters while they can part
 
     std::vector<float> A1, A2, C, St, Ak, Bk, OL, OR;
+    std::vector<float> Rim[kContacts], Slip[kContacts];
     const double rS = std::min(c.strikeRadius, 0.999);
     mTopHz = 0.0;
-    for (const Cand& x : all) {
-        const int need = (x.m == 0) ? 1 : 2;
-        if ((int)A1.size() + need > std::min(c.maxModes, kMaxModes)) break;
-        mTopHz = x.f;
+    const int budget = std::min(c.maxModes, kMaxModes);
 
-        const double phiS = shapeAt(x.table, x.m, x.lam, rS);
-        // integral over the unit disc of phi (axisymmetric modes only: the others integrate to 0)
-        double mean = 0.0;
-        if (x.m == 0) {
-            const int Q = 256;
-            for (int q = 0; q < Q; ++q) {
-                const double r = (q + 0.5) / Q;
-                mean += shapeAt(x.table, 0, x.lam, r) * r;
-            }
-            mean *= 2.0 * M_PI / Q;
-        }
-        const double ak  = 2.0 / (M_PI * Rc) * mean;
-        const double bk  = x.lam * x.lam / (2.0 * M_PI * a * a);
-        const double rad = (x.f / fRad) / std::sqrt(1.0 + (x.f / fRad) * (x.f / fRad));
-        const double t60 = std::max(0.02, std::min(c.maxT60, 2.2 / (c.lossFactor * x.f)));
-        const uint32_t hsh = hashMode(c.seed, x.m, x.n);
-        const double psi = 2.0 * M_PI * unit(hsh);
-        const double eps = kSplit * (2.0 * unit(hsh >> 7 ^ 0x5A5A5A) - 1.0);
-
-        for (int part = 0; part < need; ++part) {
-            auto ang = [&](double th) {
-                if (x.m == 0) return 1.0;
-                const double ph = x.m * (th - psi);
-                return part == 0 ? std::cos(ph) : std::sin(ph);
-            };
-            const double f = (x.m == 0) ? x.f : x.f * (part == 0 ? 1.0 - eps : 1.0 + eps);
-            const double w = 2.0 * M_PI * f;
-            const double r = std::exp(-6.907755 / (t60 * mSampleRate));
-            A1.push_back((float)(2.0 * r * std::cos(w * dt)));
-            A2.push_back((float)(-r * r));
-            // impulse-invariant force gain: a force F held for one sample (impulse F dt) rings the
-            // mode at amplitude F dt / (M w), and the first sample is that times sin(w dt).
-            C.push_back((float)(dt * std::sin(w * dt) / (mass * w)));
-            St.push_back((float)(phiS * ang(0.0)));
-            Ak.push_back((float)ak);            // m = 0 only, so no angular factor
-            Bk.push_back((float)bk);
-            // Output: velocity (x[n] - x[n-1]) / dt; fold 1/dt into the gain.
-            const double g = kOutputGain * rad / dt;
-            OL.push_back((float)(g * ang(+kMicAngle)));
-            OR.push_back((float)(g * ang(-kMicAngle)));
-        }
-    }
-    // Hi-hat: each mode's shape at the contact points (the rim, at angles spread around it).
-    std::vector<float> Rim[kContacts], Slip[kContacts];
-    if (c.hat) {
-        for (const Cand& x : all) {
+    // One plate's modes into the arrays. isBottom: the lower hat cymbal (no stick, no stretch:
+    // it is only ever pushed by the rim contact, gently), its rim seen from the top cymbal's side
+    // (the contact acts on the gap, top minus bottom, so its rim and slip enter with the other sign).
+    auto emit = [&](const std::vector<Cand>& list, double hX, double aX, double t60Cap, double radGain,
+                    uint32_t seed, bool isBottom, int cap) {
+        const double massX = kDensity * hX * aX * aX;
+        const double fRadX = kRadiationKa * kSpeedOfSound / (2.0 * M_PI * aX);
+        // Closed hat: the pedal presses the rims together all the way round. Bronze on bronze
+        // under that line load micro-slips as the plate bends: dry friction, mu p, regularised to a
+        // dashpot below kLineSlipEps, on each mode's in-plane slip at the rim ((h/2) dphi/dr), plus the
+        // loss of the normal micro-impacts along the line (kLineNormalLoss, set by ear). Round a
+        // full circle the line integral is diagonal in m, so each mode just gets its own extra
+        // loss (cross terms between modes of equal m, different n, dropped).
+        const double pLine = pressed ? c.hatPressN / (2.0 * M_PI * aX) : 0.0;   // N per metre of rim
+        const double cT = kFriction * pLine / kLineSlipEps;                          // N s / m^2
+        const double cN = kLineNormalLoss * pLine;                               // N s / m^2
+        for (const Cand& x : list) {
             const int need = (x.m == 0) ? 1 : 2;
-            if ((int)Rim[0].size() + need > (int)A1.size()) break;
-            const double phiR = shapeAt(x.table, x.m, x.lam, 0.999);
-            const double dPhiR = (phiR - shapeAt(x.table, x.m, x.lam, 0.989)) / 0.010;   // d/dr, unit disc
-            const uint32_t hsh = hashMode(c.seed, x.m, x.n);
+            if ((int)A1.size() + need > cap) break;
+            if (!isBottom) mTopHz = x.f;
+
+            const double phiS = isBottom ? 0.0 : shapeAt(x.table, x.m, x.lam, rS);
+            double mean = 0.0;
+            if (x.m == 0 && !isBottom) {
+                const int Q = 256;
+                for (int q = 0; q < Q; ++q) {
+                    const double r = (q + 0.5) / Q;
+                    mean += shapeAt(x.table, 0, x.lam, r) * r;
+                }
+                mean *= 2.0 * M_PI / Q;
+            }
+            const double ak  = isBottom ? 0.0 : 2.0 / (M_PI * Rc) * mean;
+            const double bk  = isBottom ? 0.0 : x.lam * x.lam / (2.0 * M_PI * aX * aX);
+            const double rad = (x.f / fRadX) / std::sqrt(1.0 + (x.f / fRadX) * (x.f / fRadX));
+            double t60 = std::max(0.02, std::min(t60Cap, 2.2 / (c.lossFactor * x.f)));
+            const double phiR  = (c.hat) ? shapeAt(x.table, x.m, x.lam, 0.999) : 0.0;
+            const double dPhiR = (c.hat) ? (phiR - shapeAt(x.table, x.m, x.lam, 0.989)) / 0.010 : 0.0;
+            const double slipK = 0.5 * hX * dPhiR / aX;      // in-plane slip at the rim per unit x
+            if (pressed && !isBottom) {
+                // line integral of (shape)^2 round the rim: 2 pi a (m = 0), pi a (each twin)
+                const double ring = (x.m == 0 ? 2.0 : 1.0) * M_PI * aX;
+                const double d = (cT * slipK * slipK + cN * phiR * phiR) * ring;    // N s / m
+                const double sigma = d / (2.0 * massX);                               // 1/s
+                t60 = 1.0 / (1.0 / t60 + sigma / 6.907755);
+            }
+            const uint32_t hsh = hashMode(seed, x.m, x.n);
             const double psi = 2.0 * M_PI * unit(hsh);
-            for (int part = 0; part < need; ++part)
+            const double eps = kSplit * (2.0 * unit(hsh >> 7 ^ 0x5A5A5A) - 1.0);
+
+            for (int part = 0; part < need; ++part) {
+                auto ang = [&](double th) {
+                    if (x.m == 0) return 1.0;
+                    const double ph = x.m * (th - psi);
+                    return part == 0 ? std::cos(ph) : std::sin(ph);
+                };
+                const double f = (x.m == 0) ? x.f : x.f * (part == 0 ? 1.0 - eps : 1.0 + eps);
+                const double w = 2.0 * M_PI * f;
+                const double r = std::exp(-6.907755 / (t60 * mSampleRate));
+                A1.push_back((float)(2.0 * r * std::cos(w * dt)));
+                A2.push_back((float)(-r * r));
+                // impulse-invariant force gain: a force F held for one sample (impulse F dt) rings the
+                // mode at amplitude F dt / (M w), and the first sample is that times sin(w dt).
+                C.push_back((float)(dt * std::sin(w * dt) / (massX * w)));
+                St.push_back((float)(phiS * ang(0.0)));
+                Ak.push_back((float)ak);            // m = 0 only, so no angular factor
+                Bk.push_back((float)bk);
+                // Output: velocity (x[n] - x[n-1]) / dt; fold 1/dt into the gain.
+                const double g = kOutputGain * radGain * rad / dt;
+                OL.push_back((float)(g * ang(+kMicAngle)));
+                OR.push_back((float)(g * ang(-kMicAngle)));
+                const double sgn = isBottom ? -1.0 : 1.0;
                 for (int j = 0; j < kContacts; ++j) {
                     const double th = 2.0 * M_PI * j / kContacts + 0.4;   // off the stroke line
-                    const double ph = x.m * (th - psi);
-                    const double ang = (x.m == 0) ? 1.0 : (part == 0 ? std::cos(ph) : std::sin(ph));
-                    Rim[j].push_back((float)(phiR * ang));
-                    Slip[j].push_back((float)(0.5 * h * dPhiR / a * ang));
+                    Rim[j].push_back((float)(bottom ? sgn * phiR * ang(th) : 0.0));
+                    // the top's underside and the bottom's top side slip opposite ways for the
+                    // same bend, so the bottom's slip adds to the relative slip with this sign
+                    Slip[j].push_back((float)(bottom ? slipK * ang(th) : 0.0));
                 }
+            }
         }
+    };
+    emit(all, h, a, c.maxT60, 1.0, c.seed, false, bottom ? std::max(8, budget - kBottomBudget) : budget);
+    if (bottom) {
+        // The top hat cymbal's rigid-body motion on its clutch: it lifts and sinks against the
+        // pedal spring (the foot) and rocks on the clutch felts. A stick on the edge tips the
+        // whole cymbal, and that, more than its bending, is what slaps the rim onto the bottom
+        // cymbal in a half-open hat. Shapes on the unit disc normalised like the plate modes
+        // (integral phi^2 = 1): lift 1/sqrt(pi), tilt (2/sqrt(pi)) r cos / sin theta. No
+        // stretch, no slip, barely any sound of their own (they radiate as a tiny dipole).
+        const double massX = kDensity * h * a * a;
+        const double lift = 1.0 / std::sqrt(M_PI), tilt = 2.0 / std::sqrt(M_PI);
+        struct Rigid { double f, q; int kind; };   // kind 0 lift, 1 tilt cos, 2 tilt sin
+        const Rigid rig[3] = { { kRigidLiftHz, kRigidQ, 0 }, { kRigidTiltHz, kRigidQ, 1 }, { kRigidTiltHz * 1.07, kRigidQ, 2 } };
+        for (const Rigid& g : rig) {
+            const double w = 2.0 * M_PI * g.f;
+            const double r = std::exp(-w / (2.0 * g.q) * dt);
+            auto shape = [&](double rr, double th) {
+                return g.kind == 0 ? lift : tilt * rr * (g.kind == 1 ? std::cos(th) : std::sin(th));
+            };
+            A1.push_back((float)(2.0 * r * std::cos(w * dt)));
+            A2.push_back((float)(-r * r));
+            C.push_back((float)(dt * std::sin(w * dt) / (massX * w)));
+            St.push_back((float)shape(rS, 0.0));
+            Ak.push_back(0.0f); Bk.push_back(0.0f);
+            OL.push_back(0.0f); OR.push_back(0.0f);
+            for (int j = 0; j < kContacts; ++j) {
+                const double th = 2.0 * M_PI * j / kContacts + 0.4;
+                Rim[j].push_back((float)shape(1.0, th));
+                Slip[j].push_back(0.0f);
+            }
+        }
+    }
+    mNTop = (int)A1.size();
+    if (bottom) {
+        // The bottom cymbal: same size, heavier (hat pairs: a heavier bottom), held by its cup on
+        // the stand's felt; below the top cymbal, so it radiates partly shadowed (set by ear).
+        const double hB = h * kBottomThick;
+        const double cpB = hB * kBendingSpeed / (2.0 * M_PI * a * a);
+        const std::vector<Cand> allB = collect(cpB, fRing, std::min(fMax, kBottomMaxHz));
+        emit(allB, hB, a, c.maxT60, kBottomRadiation, c.seed * 7 + 3, true, budget);
     }
     mCount  = (int)A1.size();
     mPadded = (mCount + 7) / 8 * 8;
@@ -215,7 +295,7 @@ void ShellCymbal::rebuild() {
     for (int j = 0; j < kContacts; ++j) {
         std::fill_n(mRim[j], kMaxModes, 0.0f);
         std::fill_n(mSlip[j], kMaxModes, 0.0f);
-        if (c.hat) {
+        if (bottom) {
             std::copy(Rim[j].begin(), Rim[j].end(), mRim[j]);
             std::copy(Slip[j].begin(), Slip[j].end(), mSlip[j]);
         }
@@ -225,13 +305,13 @@ void ShellCymbal::rebuild() {
     // Felt clutch: which modes move the centre (m = 0: up-down) or tilt it (m = 1, about the x and
     // y axes), and by how much. Only on hats.
     for (Sparse& sp : mClutch) { sp.idx.clear(); sp.g.clear(); sp.G = 0.0; sp.prev = 0.0; }
-    if (c.hat) {
+    if (bottom) {
         mClutch[0].c = kClutchTrans;
         mClutch[1].c = mClutch[2].c = kClutchTilt;
         int k = 0;
         for (const Cand& x : all) {
             const int need = (x.m == 0) ? 1 : 2;
-            if (k + need > mCount) break;
+            if (k + need > mNTop) break;
             if (x.m == 0) {
                 const double g0 = shapeAt(x.table, 0, x.lam, 0.0);
                 mClutch[0].idx.push_back(k); mClutch[0].g.push_back((float)g0);
@@ -303,14 +383,15 @@ void ShellCymbal::process(float* outL, float* outR, int n) {
         mLastPeak = 0.0f;
         return;
     }
-    if (mConfig.hat) run<true>(outL, outR, n); else run<false>(outL, outR, n);
+    // A pressed (closed) hat's contact is the line loss built into its modes: no point contacts.
+    if (mConfig.hat && mConfig.hatPressN <= 0.0) run<true>(outL, outR, n); else run<false>(outL, outR, n);
     float pk = 0.0f;
     for (int i = 0; i < n; ++i) pk = std::max(pk, std::max(std::fabs(outL[i]), std::fabs(outR[i])));
     mLastPeak = pk;
 }
 
 void ShellCymbal::settle() {
-    if (!mConfig.hat) return;
+    if (!mConfig.hat || mConfig.hatPressN > 0.0) return;
     // Ramp the gap from open-enough-to-be-free down to the rest gap over 0.2 s, then let the plate
     // come to rest for 0.4 s: the pedal closing slowly, unheard.
     const int ramp = (int)(0.2 * mSampleRate), hold = (int)(0.4 * mSampleRate);

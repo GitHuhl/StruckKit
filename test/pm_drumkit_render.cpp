@@ -360,6 +360,9 @@ int main(int argc, char** argv) {
    reportCymbal("crash, thin 1", Cs, 0xFFFF, { { DrumKitParamItemCrashThin, 1.0f } });
    reportCymbal("crash, thin 0 (heavy)", Cs, 0xFFFF, { { DrumKitParamItemCrashThin, 0.0f } });
    reportCymbal("crash, stroke 1 (tip/bow)", Cs, 0xB000, { { DrumKitParamItemCrashStroke, 1.0f } });
+   // the ride is on the General MIDI map only (51 ride, 53 bell)
+   reportCymbal("ride, bow, vel 1.0", 51, 0xFFFF, { { DrumKitParamItemKeyMap, 1.0f } });
+   reportCymbal("ride, bell, vel 1.0", 53, 0xFFFF, { { DrumKitParamItemKeyMap, 1.0f } });
    reportCymbal("hat open, vel 1.0", Fs, 0xFFFF, {});
    reportCymbal("hat half, vel 1.0", Gs, 0xFFFF, {});
    reportCymbal("hat closed, vel 1.0", As, 0xFFFF, {});
@@ -396,6 +399,23 @@ int main(int argc, char** argv) {
          hh.push_back({ t, Fs, 0xE000 }); t += 0.6;
          hh.push_back({ t, As, 0x9000 });   // the pedal closing it
          writeWav(outDir + "/hihat_groove.wav", render(hh, t + 1.0, {}));
+         // the same groove's half-open bar on its own, tight to loose (Sizzle 0, .6, 1)
+         for (float sz : { 0.0f, 0.6f, 1.0f }) {
+            std::vector<Hit> hb;
+            for (int i = 0; i < 8; ++i) hb.push_back({ 0.3 * i, Gs, (uint16_t)(i % 2 == 0 ? 0xE000 : 0x9000) });
+            char nm[64]; std::snprintf(nm, sizeof nm, "/hihat_half_sizzle%.1f.wav", sz);
+            writeWav(outDir + nm, render(hb, 4.0, { { DrumKitParamItemHatSizzle, sz } }));
+         }
+      }
+      {
+         // ride: a swing pattern on the bow, then the bell
+         std::vector<Hit> rd;
+         double t = 0.0;
+         for (int bar = 0; bar < 2; ++bar)
+            for (double b : { 0.0, 0.6, 0.8, 1.2, 1.8, 2.0 }) rd.push_back({ t + b, 51, (uint16_t)(b == 0.0 || b == 1.2 ? 0xC000 : 0x8000) });
+         t += 2.4 * 2;
+         for (int i = 0; i < 4; ++i) rd.push_back({ t + 0.4 * i, 53, 0xC000 });
+         writeWav(outDir + "/ride_study.wav", render(rd, t + 4.0, { { DrumKitParamItemKeyMap, 1.0f } }));
       }
    }
 

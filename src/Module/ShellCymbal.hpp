@@ -68,6 +68,11 @@ public:
         // Closed: the pedal presses the rims together with this force (N); > 0 replaces the gap
         // and the point contacts with a line contact all round the rim (see rebuild).
         double hatPressN     = 0.0;
+        // The top cymbal on its clutch (estimates): lift against the pedal spring, rocking on the
+        // felts, and how damped the felts leave that. A loose clutch / light foot: lower, less damped.
+        double hatLiftHz     = 30.0;
+        double hatTiltHz     = 60.0;
+        double hatClutchQ    = 2.0;
 
         bool operator==(const Config& o) const;
     };

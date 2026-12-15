@@ -12,8 +12,11 @@
 //   grooves     whole patterns: a rock beat (closed / half-open / open hats, crash), a ride
 //               pattern, and a "worst moment" (every cymbal struck at once): mean, worst block,
 //               and the most voices sounding at once.
+//   cymbal builds  how many shell-cymbal table sets were built for that row (cache misses: each is
+//               a ~1-2 ms rebuild inside an audio block). Settings already seen cost none.
 
 #include "VoiceManager.hpp"
+#include "ShellCymbal.hpp"
 #include "pm_addresses.h"
 #include "pm_midi.h"
 #include "pm_params.h"
@@ -99,8 +102,11 @@ static Load best(int runs, const std::vector<Hit>& hits, double seconds, const P
    return b;
 }
 
+static long gBuildsBefore = 0;
 static void row(const char* name, const Load& l) {
-   std::printf("  %-26s %7.2f%%   %7.1f%%   %7.1f%%   %3u\n", name, l.meanPct, l.worstBlockPct, l.noteOnPct, l.maxVoices);
+   const long builds = ShellCymbal::buildCount() - gBuildsBefore;
+   gBuildsBefore = ShellCymbal::buildCount();
+   std::printf("  %-26s %7.2f%%   %7.1f%%   %7.1f%%   %3u     %ld\n", name, l.meanPct, l.worstBlockPct, l.noteOnPct, l.maxVoices, builds);
 }
 
 int main(int argc, char** argv) {
@@ -109,7 +115,7 @@ int main(int argc, char** argv) {
 
    std::printf("Drum kit cost, 48 kHz, 512-sample blocks, best of %d runs.\n", runs);
    std::printf("  mean: %% of one core. worst block / note-on: %% of the block's real-time budget (10.7 ms).\n\n");
-   std::printf("  %-26s %8s   %8s   %8s   %s\n", "piece (1 hit/s, full vel)", "mean", "worst blk", "note-on", "voices");
+   std::printf("  %-26s %8s   %8s   %8s   %s   %s\n", "piece (1 hit/s, full vel)", "mean", "worst blk", "note-on", "voices", "cymbal builds");
 
    struct Piece { const char* name; uint8_t note; bool gmMap; };
    // StruckKit map (C3 = 60): C kick, C# crash 1, D kick 2, D# crash 2, E snare, F rimshot,
@@ -129,7 +135,7 @@ int main(int argc, char** argv) {
       row(p.name, best(runs, h, (double)n, p.gmMap ? gm : Params{}));
    }
 
-   std::printf("\n  %-26s %8s   %8s   %8s   %s\n", "groove", "mean", "worst blk", "note-on", "voices");
+   std::printf("\n  %-26s %8s   %8s   %8s   %s   %s\n", "groove", "mean", "worst blk", "note-on", "voices", "cymbal builds");
    const double e8 = 60.0 / 100.0 / 2.0;   // eighths at 100 BPM
    {
       // rock: 4 bars; closed eighths, a half-open bar, an open hat closed by the pedal, crash on 1

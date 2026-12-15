@@ -7,6 +7,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <cstdlib>
+#include <cstdio>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #if defined(__SSE__) || defined(_M_X64)
 #include <xmmintrin.h>
 #define SHELL_FTZ 1
@@ -95,11 +101,67 @@ void ShellCymbal::configure(const Config& c) {
     rebuild();
 }
 
+// The tables for (config, sample rate): from the cache if another voice (or an earlier note) already
+// built them, otherwise built now and cached. Everything in them is read-only once built, so any
+// number of voices share one set; each voice keeps only its own moving state. The stick (tip mass,
+// speed) only scales the stroke, so it is not part of the key. Guarded by a mutex (taken here, on
+// a configuration change, never per sample) because plugin instances may run on different threads.
+static std::atomic<long>   sBuilds { 0 };
+static std::atomic<double> sLastBuildMs { 0.0 };
+long   ShellCymbal::buildCount()  { return sBuilds.load(); }
+double ShellCymbal::lastBuildMs() { return sLastBuildMs.load(); }
+
+std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::acquire(const Config& c, double sr) {
+    Config key = c;
+    key.tipMass = 0.0; key.maxStickSpeed = 0.0;
+    struct Entry { Config key; double sr; std::shared_ptr<const Tables> t; };
+    static std::mutex lock;
+    static std::vector<Entry> cache;   // most recently used last
+    {
+        std::lock_guard<std::mutex> g(lock);
+        for (size_t i = 0; i < cache.size(); ++i)
+            if (cache[i].sr == sr && cache[i].key == key) {
+                Entry e = cache[i];
+                cache.erase(cache.begin() + (long)i);
+                cache.push_back(e);
+                return e.t;
+            }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<const Tables> t = build(key, sr);   // outside the lock: other voices keep going
+    sLastBuildMs.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    sBuilds.fetch_add(1);
+    std::lock_guard<std::mutex> g(lock);
+    cache.push_back({ key, sr, t });
+    if (cache.size() > kCacheSize) cache.erase(cache.begin());   // voices still holding it keep it alive
+    return t;
+}
+
+void ShellCymbal::rebuild() {
+    mT = acquire(mConfig, mSampleRate);
+    const Tables& T = *mT;
+    const int nSegPad = T.mSegCos[0].empty() ? 0 : (int)T.mSegCos[0].size();
+    for (auto* v : { &mSegRC, &mSegRS, &mSegSC1, &mSegSS1, &mSegSC0, &mSegSS0 }) v->assign((size_t)nSegPad, 0.0f);
+    reset();
+}
+
+bool ShellCymbal::prewarm(const Config& c, double sr) {
+    // Only a real cymbal: at voice set-up the host may not have set the parameters yet, and a
+    // garbage size would build (and cache) a table set nobody plays. The first stroke builds then.
+    if (!(sr > 0.0 && sr < 1.0e6) || !(c.diameterInch >= 4.0 && c.diameterInch <= 40.0)
+        || !(c.thicknessMm >= 0.1 && c.thicknessMm <= 10.0) || !(c.domeRise >= 0.0 && c.domeRise <= 0.5)
+        || !(c.lossFactor > 0.0 && c.lossFactor < 1.0) || !(c.strikeRadius >= 0.0 && c.strikeRadius <= 1.0))
+        return false;
+    return (bool)acquire(c, sr);
+}
+
 void ShellCymbal::reset() {
+    static const Tables kNone;                 // before the first configure: nothing to read
+    const Tables& T = mT ? *mT : kNone;
     mLastPeak = 0.0f;
     mNextL = mNextP = 0.0f;
-    for (int j = 0; j < kContacts; ++j) { mGap[j] = mGapTarget[j]; mPrevPen[j] = 0.0; mPrevSlipPos[j] = 0.0; }
-    for (Sparse& sp : mClutch) sp.prev = 0.0;
+    for (int j = 0; j < kContacts; ++j) { mGap[j] = T.mGapTarget[j]; mPrevPen[j] = 0.0; mPrevSlipPos[j] = 0.0; }
+    for (double& p : mClutchPrev) p = 0.0;
     mMaxRim = 0.0; mContactOn = mContactSamples = 0; mImpacts = 0; mWasInContact = false; mSumN = mSumT = 0.0;
     std::fill_n(mX1, kMaxModes, 0.0f);
     std::fill_n(mX0, kMaxModes, 0.0f);
@@ -107,8 +169,13 @@ void ShellCymbal::reset() {
     mSavOn = false;
 }
 
-void ShellCymbal::rebuild() {
-    const Config& c = mConfig;
+std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, double mSampleRate) {
+    const double sr = mSampleRate;
+    auto nt = std::make_shared<Tables>();
+    Tables& T = *nt;
+    if (!(c.diameterInch >= 4.0 && c.diameterInch <= 40.0) || !(c.thicknessMm >= 0.1 && c.thicknessMm <= 10.0)
+        || !(sr > 0.0))
+        return nt;   // not a cymbal (a parameter not set yet): no modes, silence
     const double a   = 0.5 * c.diameterInch * 0.0254;
     const double h   = c.thicknessMm * 1e-3;
     const double A   = M_PI * a * a;
@@ -137,15 +204,16 @@ void ShellCymbal::rebuild() {
         }
         for (int m = 0; ; ++m) {
             bool any = false;
-            for (int n = 0; ; ++n) {
+            for (int n = 0; n < 2000; ++n) {   // (bounded: a guard against bad input)
                 const double lam = Plate::wkbLambda(m, n);
                 if (lam < kPlateTableLamMax) continue;
                 const double f = fOf(m, n, lam);
-                if (f >= fTop) break;
+                if (!(f < fTop)) break;   // also stops on NaN (a setting not yet valid)
                 v.push_back({ f, m, n, lam, -1 });
                 any = true;
             }
             if (!any && (double)m > kPlateTableLamMax) break;
+            if (m > 2000) break;   // never reached by a real cymbal; a guard against bad input
         }
         std::sort(v.begin(), v.end(), [](const Cand& x, const Cand& y) { return x.f < y.f; });
         return v;
@@ -160,7 +228,7 @@ void ShellCymbal::rebuild() {
     std::vector<float> RC, RS, SC, SS;
     std::vector<int>   Mo, Grp;
     const double rS = std::min(c.strikeRadius, 0.999);
-    mTopHz = 0.0;
+    T.mTopHz = 0.0;
     const int budget = std::min(c.maxModes, kMaxModes);
 
     // One plate's modes into the arrays. isBottom: the lower hat cymbal (no stick, no stretch:
@@ -182,7 +250,7 @@ void ShellCymbal::rebuild() {
         for (const Cand& x : list) {
             const int need = (x.m == 0) ? 1 : 2;
             if ((int)A1.size() + need > cap) break;
-            if (!isBottom) mTopHz = x.f;
+            if (!isBottom) T.mTopHz = x.f;
 
             const double phiS = isBottom ? 0.0 : shapeAt(x.table, x.m, x.lam, rS);
             double mean = 0.0;
@@ -280,7 +348,7 @@ void ShellCymbal::rebuild() {
             Mo.push_back(g.kind == 0 ? 0 : 1); Grp.push_back(0);
         }
     }
-    mNTop = (int)A1.size();
+    T.mNTop = (int)A1.size();
     if (bottom) {
         // The bottom cymbal: same size, heavier (hat pairs: a heavier bottom), held by its cup on
         // the stand's felt; below the top cymbal, so it radiates partly shadowed (set by ear).
@@ -289,73 +357,72 @@ void ShellCymbal::rebuild() {
         const std::vector<Cand> allB = collect(cpB, fRing, std::min(fMax, kBottomMaxHz));
         emit(allB, hB, a, c.maxT60, kBottomRadiation, c.seed * 7 + 3, true, budget);
     }
-    mCount  = (int)A1.size();
-    mPadded = (mCount + 7) / 8 * 8;
+    T.mCount  = (int)A1.size();
+    T.mPadded = (T.mCount + 7) / 8 * 8;
     // Hats: store the modes grouped by cymbal and by m. The rim of either cymbal at angle theta is
     // then sum over groups of cos(m theta) C_g + sin(m theta) S_g, with C_g, S_g one pass over the
     // modes, so any number of contact points costs one pass, not one per point (and the forces go
     // back the same way).
-    std::vector<int> order(mCount), inv(mCount);
-    for (int k = 0; k < mCount; ++k) order[k] = k;
+    std::vector<int> order(T.mCount), inv(T.mCount);
+    for (int k = 0; k < T.mCount; ++k) order[k] = k;
     if (bottom)
         std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
             return Grp[x] != Grp[y] ? Grp[x] < Grp[y] : Mo[x] < Mo[y];
         });
-    for (int k = 0; k < mCount; ++k) inv[order[k]] = k;
+    for (int k = 0; k < T.mCount; ++k) inv[order[k]] = k;
     auto perm = [&](const std::vector<float>& v, float* dst) {
         std::fill_n(dst, kMaxModes, 0.0f);
-        if ((int)v.size() < mCount) return;
-        for (int k = 0; k < mCount; ++k) dst[k] = v[order[k]];
+        if ((int)v.size() < T.mCount) return;
+        for (int k = 0; k < T.mCount; ++k) dst[k] = v[order[k]];
     };
-    perm(A1, mA1); perm(A2, mA2); perm(C, mC); perm(St, mStrike);
-    perm(Ak, mAk); perm(Bk, mBk); perm(OL, mOutL); perm(OR, mOutR);
-    perm(RC, mRc); perm(RS, mRs); perm(SC, mSc); perm(SS, mSs);
-    mSegB.clear(); mSegE.clear(); mSegM.clear();
+    perm(A1, T.mA1); perm(A2, T.mA2); perm(C, T.mC); perm(St, T.mStrike);
+    perm(Ak, T.mAk); perm(Bk, T.mBk); perm(OL, T.mOutL); perm(OR, T.mOutR);
+    perm(RC, T.mRc); perm(RS, T.mRs); perm(SC, T.mSc); perm(SS, T.mSs);
+    T.mSegB.clear(); T.mSegE.clear(); T.mSegM.clear();
     if (bottom) {
-        for (int k = 0; k < mCount; ) {
+        for (int k = 0; k < T.mCount; ) {
             const int g = Grp[order[k]], m = Mo[order[k]];
             int e = k;
-            while (e < mCount && Grp[order[e]] == g && Mo[order[e]] == m) ++e;
-            mSegB.push_back(k); mSegE.push_back(e); mSegM.push_back(m);
+            while (e < T.mCount && Grp[order[e]] == g && Mo[order[e]] == m) ++e;
+            T.mSegB.push_back(k); T.mSegE.push_back(e); T.mSegM.push_back(m);
             k = e;
         }
     }
-    const int nSeg = (int)mSegB.size();
+    const int nSeg = (int)T.mSegB.size();
     const int nSegPad = (nSeg + 7) / 8 * 8;   // tables padded with zeros, for lane-wise sums
     for (int j = 0; j < kContacts; ++j) {
         const double th = 2.0 * M_PI * j / kContacts + 0.4;   // off the stroke line
-        mSegCos[j].assign(nSegPad, 0.0f); mSegSin[j].assign(nSegPad, 0.0f);
+        T.mSegCos[j].assign(nSegPad, 0.0f); T.mSegSin[j].assign(nSegPad, 0.0f);
         for (int q = 0; q < nSeg; ++q) {
-            mSegCos[j][q] = (float)std::cos(mSegM[q] * th);
-            mSegSin[j][q] = (float)std::sin(mSegM[q] * th);
+            T.mSegCos[j][q] = (float)std::cos(T.mSegM[q] * th);
+            T.mSegSin[j][q] = (float)std::sin(T.mSegM[q] * th);
         }
     }
-    for (auto* v : { &mSegRC, &mSegRS, &mSegSC1, &mSegSS1, &mSegSC0, &mSegSS0 }) v->assign(nSegPad, 0.0f);
     // The rim and slip at each contact point, per mode (for the constants below only).
-    std::vector<std::vector<float>> Rim(kContacts, std::vector<float>(mCount, 0.0f)), Slip = Rim;
+    std::vector<std::vector<float>> Rim(kContacts, std::vector<float>(T.mCount, 0.0f)), Slip = Rim;
     for (int j = 0; j < kContacts; ++j)
         for (int q = 0; q < nSeg; ++q)
-            for (int k = mSegB[q]; k < mSegE[q]; ++k) {
-                Rim[j][k]  = mRc[k] * mSegCos[j][q] + mRs[k] * mSegSin[j][q];
-                Slip[j][k] = mSc[k] * mSegCos[j][q] + mSs[k] * mSegSin[j][q];
+            for (int k = T.mSegB[q]; k < T.mSegE[q]; ++k) {
+                Rim[j][k]  = T.mRc[k] * T.mSegCos[j][q] + T.mRs[k] * T.mSegSin[j][q];
+                Slip[j][k] = T.mSc[k] * T.mSegCos[j][q] + T.mSs[k] * T.mSegSin[j][q];
             }
     for (int j = 0; j < kContacts; ++j) {
-        mGt[j] = 0.0;
-        for (int k = 0; k < mCount; ++k) mGt[j] += (double)mC[k] * Slip[j][k] * Slip[j][k];
+        T.mGt[j] = 0.0;
+        for (int k = 0; k < T.mCount; ++k) T.mGt[j] += (double)T.mC[k] * Slip[j][k] * Slip[j][k];
     }
     // Felt clutch: which modes move the centre (m = 0: up-down) or tilt it (m = 1, about the x and
     // y axes), and by how much. Only on hats.
-    for (Sparse& sp : mClutch) { sp.idx.clear(); sp.g.clear(); sp.G = 0.0; sp.prev = 0.0; }
+    for (Sparse& sp : T.mClutch) { sp.idx.clear(); sp.g.clear(); sp.G = 0.0; }
     if (bottom) {
-        mClutch[0].c = kClutchTrans;
-        mClutch[1].c = mClutch[2].c = kClutchTilt;
+        T.mClutch[0].c = kClutchTrans;
+        T.mClutch[1].c = T.mClutch[2].c = kClutchTilt;
         int k = 0;
         for (const Cand& x : all) {
             const int need = (x.m == 0) ? 1 : 2;
-            if (k + need > mNTop) break;
+            if (k + need > T.mNTop) break;
             if (x.m == 0) {
                 const double g0 = shapeAt(x.table, 0, x.lam, 0.0);
-                mClutch[0].idx.push_back(k); mClutch[0].g.push_back((float)g0);
+                T.mClutch[0].idx.push_back(k); T.mClutch[0].g.push_back((float)g0);
             } else if (x.m == 1) {
                 // slope at the centre (per metre), split into the two tilt axes by orientation
                 const double d0 = shapeAt(x.table, 1, x.lam, 0.01) / 0.01 / a;
@@ -365,48 +432,48 @@ void ShellCymbal::rebuild() {
                     // cos(theta - psi) / sin(theta - psi) as a gradient: x-component and y-component
                     const double gx = part == 0 ? std::cos(psi) : -std::sin(psi);
                     const double gy = part == 0 ? std::sin(psi) :  std::cos(psi);
-                    mClutch[1].idx.push_back(k + part); mClutch[1].g.push_back((float)(d0 * gx));
-                    mClutch[2].idx.push_back(k + part); mClutch[2].g.push_back((float)(d0 * gy));
+                    T.mClutch[1].idx.push_back(k + part); T.mClutch[1].g.push_back((float)(d0 * gx));
+                    T.mClutch[2].idx.push_back(k + part); T.mClutch[2].g.push_back((float)(d0 * gy));
                 }
             }
             k += need;
         }
-        for (Sparse& sp : mClutch)
+        for (Sparse& sp : T.mClutch)
             for (int& k : sp.idx) k = inv[k];       // into the grouped order
-        for (Sparse& sp : mClutch)
-            for (size_t q = 0; q < sp.idx.size(); ++q) sp.G += (double)mC[sp.idx[q]] * sp.g[q] * sp.g[q];
+        for (Sparse& sp : T.mClutch)
+            for (size_t q = 0; q < sp.idx.size(); ++q) sp.G += (double)T.mC[sp.idx[q]] * sp.g[q] * sp.g[q];
     }
     for (int j = 0; j < kContacts; ++j) {
-        mDL[j] = mDR[j] = mDA[j] = 0.0;
-        for (int i = 0; i < kContacts; ++i) mG[j][i] = 0.0;
-        for (int k = 0; k < mCount; ++k) {
-            mDL[j] += (double)mC[k] * Rim[j][k] * mOutL[k];
-            mDR[j] += (double)mC[k] * Rim[j][k] * mOutR[k];
-            mDA[j] += (double)mC[k] * Rim[j][k] * mAk[k];
-            for (int i = 0; i < kContacts; ++i) mG[j][i] += (double)mC[k] * Rim[j][k] * Rim[i][k];
+        T.mDL[j] = T.mDR[j] = T.mDA[j] = 0.0;
+        for (int i = 0; i < kContacts; ++i) T.mG[j][i] = 0.0;
+        for (int k = 0; k < T.mCount; ++k) {
+            T.mDL[j] += (double)T.mC[k] * Rim[j][k] * T.mOutL[k];
+            T.mDR[j] += (double)T.mC[k] * Rim[j][k] * T.mOutR[k];
+            T.mDA[j] += (double)T.mC[k] * Rim[j][k] * T.mAk[k];
+            for (int i = 0; i < kContacts; ++i) T.mG[j][i] += (double)T.mC[k] * Rim[j][k] * Rim[i][k];
         }
         // rest gap around the rim, tilted by the clutch
         const double th = 2.0 * M_PI * j / kContacts + 0.4;
-        mGapTarget[j] = (c.hatGapMm + c.hatTiltMm * std::cos(th)) * 1e-3;
+        T.mGapTarget[j] = (c.hatGapMm + c.hatTiltMm * std::cos(th)) * 1e-3;
     }
     const double Estar = kYoung / (2.0 * (1.0 - kPoisson * kPoisson));
-    mHertzK = (4.0 / 3.0) * Estar * std::sqrt(kRimRadius);
-    mHuntCrossley = kHuntCrossley;
-    reset();
-    mTwoC = c.nonlinear ? 2.0 * kInPlaneFactor * kYoung * h * A / (4.0 * (1.0 - kPoisson)) : 0.0;
+    T.mHertzK = (4.0 / 3.0) * Estar * std::sqrt(kRimRadius);
+    T.mHuntCrossley = kHuntCrossley;
+    T.mTwoC = c.nonlinear ? 2.0 * kInPlaneFactor * kYoung * h * A / (4.0 * (1.0 - kPoisson)) : 0.0;
     // Stability bound on the stretch stiffness. The tension term adds 2C*2(L+P)*b_k to each mode's
     // stiffness; at very large amplitude (a thin crash hit hard) that pushes the stiffest modes past
     // what the explicit update can hold (|a1'| < 1 + r^2) and it diverges. A real cymbal's highest
     // modes are no stiffer than the sheet can carry before it yields, so clamping the stretch
     // gain there is a stand-in for that, and inaudible below it.
-    mKbMin = -1.0e30f; mKbMax = 1.0e30f;
-    for (int k = 0; k < mCount; ++k) {
-        const double cb = (double)mC[k] * mBk[k];
+    T.mKbMin = -1.0e30f; T.mKbMax = 1.0e30f;
+    for (int k = 0; k < T.mCount; ++k) {
+        const double cb = (double)T.mC[k] * T.mBk[k];
         if (cb <= 0.0) continue;
-        const double r2 = -(double)mA2[k];
-        mKbMin = std::max(mKbMin, (float)(-0.9 * (1.0 + r2 + mA1[k]) / cb));
-        mKbMax = std::min(mKbMax, (float)( 0.9 * (1.0 + r2 - mA1[k]) / cb));
+        const double r2 = -(double)T.mA2[k];
+        T.mKbMin = std::max(T.mKbMin, (float)(-0.9 * (1.0 + r2 + T.mA1[k]) / cb));
+        T.mKbMax = std::min(T.mKbMax, (float)( 0.9 * (1.0 + r2 - T.mA1[k]) / cb));
     }
+    return nt;
 }
 
 void ShellCymbal::strike(float velocity, double contactSec) {
@@ -434,6 +501,7 @@ void ShellCymbal::process(float* outL, float* outR, int n) {
 }
 
 void ShellCymbal::settle() {
+    const Tables& T = *mT;
     if (!mConfig.hat || mConfig.hatPressN > 0.0) return;
     // Ramp the gap from open-enough-to-be-free down to the rest gap over 0.2 s, then let the plate
     // come to rest for 0.4 s: the pedal closing slowly, unheard.
@@ -442,10 +510,10 @@ void ShellCymbal::settle() {
     for (int s = 0; s < ramp + hold; s += 64) {
         const double u = std::min(1.0, (double)s / ramp);
         for (int j = 0; j < kContacts; ++j)
-            mGap[j] = mGapTarget[j] + (1.0 - u) * std::max(0.0, 2e-3 - mGapTarget[j]);
+            mGap[j] = T.mGapTarget[j] + (1.0 - u) * std::max(0.0, 2e-3 - T.mGapTarget[j]);
         run<true>(l, r, 64);
     }
-    for (int j = 0; j < kContacts; ++j) mGap[j] = mGapTarget[j];
+    for (int j = 0; j < kContacts; ++j) mGap[j] = T.mGapTarget[j];
     mMaxRim = 0.0; mContactOn = mContactSamples = 0; mImpacts = 0; mWasInContact = false; mSumN = mSumT = 0.0; mImpacts = 0;
 }
 
@@ -453,6 +521,7 @@ void ShellCymbal::settle() {
 // sample is its free motion minus what the forces themselves push it back (G F), and each force is
 // Hertz-Hunt-Crossley in that final penetration. Newton per point, Gauss-Seidel across the points.
 void ShellCymbal::solveContacts(const float wFree[kContacts], float F[kContacts]) {
+    const Tables& T = *mT;
     // Nothing touching even with no force anywhere (the usual case, between collisions): done.
     bool near = false;
     for (int j = 0; j < kContacts; ++j) near |= (double)wFree[j] - mGap[j] > 0.0;
@@ -460,23 +529,23 @@ void ShellCymbal::solveContacts(const float wFree[kContacts], float F[kContacts]
         for (int j = 0; j < kContacts; ++j) { F[j] = 0.0f; mPrevPen[j] = 0.0; }
         return;
     }
-    const double K = mHertzK, lam = mHuntCrossley * mSampleRate;   // lambda / dt
+    const double K = T.mHertzK, lam = T.mHuntCrossley * mSampleRate;   // lambda / dt
     double f[kContacts] = {};
     for (int sweep = 0; sweep < 4; ++sweep) {
         for (int j = 0; j < kContacts; ++j) {
             double others = 0.0;
-            for (int i = 0; i < kContacts; ++i) if (i != j) others += mG[j][i] * f[i];
+            for (int i = 0; i < kContacts; ++i) if (i != j) others += T.mG[j][i] * f[i];
             const double pen0 = (double)wFree[j] - others - mGap[j];   // penetration with f_j = 0
             if (pen0 <= 0.0) { f[j] = 0.0; continue; }
             // g(fj) = fj - K p^1.5 (1 + lam (p - prev)), p = pen0 - G_jj fj
             double fj = f[j];
             for (int it = 0; it < 12; ++it) {
-                const double p = pen0 - mG[j][j] * fj;
+                const double p = pen0 - T.mG[j][j] * fj;
                 if (p <= 0.0) { fj *= 0.5; continue; }
                 const double sp  = std::sqrt(p);
                 const double hc  = std::max(0.0, 1.0 + lam * (p - mPrevPen[j]));
                 const double g   = fj - K * p * sp * hc;
-                const double dpd = -mG[j][j];
+                const double dpd = -T.mG[j][j];
                 const double dg  = 1.0 - K * (1.5 * sp * hc + p * sp * lam) * dpd;
                 const double nf  = std::max(0.0, fj - g / dg);
                 if (std::fabs(nf - fj) < 1e-9 * (1.0 + nf)) { fj = nf; break; }
@@ -487,7 +556,7 @@ void ShellCymbal::solveContacts(const float wFree[kContacts], float F[kContacts]
     }
     for (int j = 0; j < kContacts; ++j) {
         double others = 0.0;
-        for (int i = 0; i < kContacts; ++i) others += mG[j][i] * f[i];
+        for (int i = 0; i < kContacts; ++i) others += T.mG[j][i] * f[i];
         mPrevPen[j] = std::max(0.0, (double)wFree[j] - others - mGap[j]);
         F[j] = (float)f[j];
     }
@@ -495,17 +564,19 @@ void ShellCymbal::solveContacts(const float wFree[kContacts], float F[kContacts]
 
 // Per group of equal m: C = sum_k c_k x_k, S = sum_k s_k x_k over the group's modes.
 void ShellCymbal::segSums(const float* c, const float* s, const float* x, float* C, float* S) const {
-    const int nSeg = (int)mSegB.size();
+    const Tables& T = *mT;
+    const int nSeg = (int)T.mSegB.size();
     for (int q = 0; q < nSeg; ++q) {
         float a = 0.0f, b = 0.0f;
-        for (int k = mSegB[q]; k < mSegE[q]; ++k) { a += c[k] * x[k]; b += s[k] * x[k]; }
+        for (int k = T.mSegB[q]; k < T.mSegE[q]; ++k) { a += c[k] * x[k]; b += s[k] * x[k]; }
         C[q] = a; S[q] = b;
     }
 }
 
 // sum over groups of c C + s S, in 8 lanes (the tables are padded to a multiple of 8 with zeros)
 float ShellCymbal::segDot(const float* c, const float* s, const float* C, const float* S) const {
-    const int n = (int)mSegCos[0].size();
+    const Tables& T = *mT;
+    const int n = (int)T.mSegCos[0].size();
     float acc[8] = {};
     for (int q = 0; q < n; q += 8)
         for (int l = 0; l < 8; ++l) acc[l] += c[q + l] * C[q + l] + s[q + l] * S[q + l];
@@ -514,9 +585,10 @@ float ShellCymbal::segDot(const float* c, const float* s, const float* C, const 
 
 // Per group: C = sum of u, S = sum of v over the group's modes (whole 8-lane blocks vectorised).
 void ShellCymbal::segAdd(const float* u, const float* v, float* C, float* S) const {
-    const int nSeg = (int)mSegB.size();
+    const Tables& T = *mT;
+    const int nSeg = (int)T.mSegB.size();
     for (int q = 0; q < nSeg; ++q) {
-        const int b = mSegB[q], e = mSegE[q];
+        const int b = T.mSegB[q], e = T.mSegE[q];
         float a = 0.0f, c = 0.0f;
         int k = b;
         for (; k < e && (k & 7); ++k) { a += u[k]; c += v[k]; }   // up to an 8-lane boundary
@@ -538,20 +610,73 @@ float ShellCymbal::strikeForceAt(int pos) const {
     return (float)(mStrikeForce * w);
 }
 
+// One explicit step of every mode: x[n+1] = A1 x + A2 x[n-1] + C F, F the stick, the stretch's
+// a-term and its b-term; and the output, stretch and (kRim) rim-product sums of the new x. A
+// function of its own so the "no overlap" (__restrict) promises hold: the tables are shared
+// between voices, so the compiler cannot see that they never overlap a voice's state, and would
+// otherwise re-check at run time on every 8 modes (about twice the cost).
+template <bool kRim>
+static inline void stepModes(int N, float Fs, float kA, float kB,
+                             const float* __restrict a1, const float* __restrict a2, const float* __restrict cc,
+                             const float* __restrict sk, const float* __restrict ak, const float* __restrict bk,
+                             const float* __restrict oL, const float* __restrict oR,
+                             const float* __restrict rc, const float* __restrict rs,
+                             float* __restrict x1, float* __restrict x0, float* __restrict pu, float* __restrict pv,
+                             float* __restrict accOL, float* __restrict accOR, float* __restrict accL, float* __restrict accP) {
+    for (int i = 0; i < N; i += 8)
+        for (int l = 0; l < 8; ++l) {
+            const int k = i + l;
+            const float x  = x1[k];
+            const float F  = Fs * sk[k] + kA * ak[k] + kB * bk[k] * x;
+            const float xn = a1[k] * x + a2[k] * x0[k] + cc[k] * F;
+            x0[k] = x;
+            x1[k] = xn;
+            const float v = xn - x;
+            accOL[l] += v * oL[k];
+            accOR[l] += v * oR[k];
+            accL[l]  += ak[k] * xn;
+            accP[l]  += bk[k] * xn * xn;
+            if (kRim) { pu[k] = rc[k] * xn; pv[k] = rs[k] * xn; }
+        }
+}
+
+// The contact and friction forces of one group of equal m applied to its modes (see stepModes for
+// why a function of its own): position, output, and stretch sums of the corrected positions.
+static inline void applyContact(int b, int e, float nC, float nS, float tC, float tS,
+                                const float* __restrict cc, const float* __restrict rc, const float* __restrict rs,
+                                const float* __restrict sc, const float* __restrict ss,
+                                const float* __restrict oL, const float* __restrict oR,
+                                const float* __restrict ak, const float* __restrict bk,
+                                float* __restrict x1, float* __restrict acc) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k = b; k < e; ++k) {
+        const float d = cc[k] * (tC * sc[k] + tS * ss[k] - nC * rc[k] - nS * rs[k]);
+        const float xn = x1[k] + d;
+        x1[k] = xn;
+        a0 += d * oL[k];
+        a1 += d * oR[k];
+        a2 += ak[k] * xn;
+        a3 += bk[k] * xn * xn;
+    }
+    acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+}
+
 template <bool kHat>
 void ShellCymbal::run(float* outL, float* outR, int n) {
+    const Tables& T = *mT;
 #ifdef SHELL_FTZ
     // A decaying mode passes through denormal floats, which the CPU handles ~100x slower: flush
     // them to zero while we run (restoring the caller's mode after).
     const unsigned csr = _mm_getcsr();
     _mm_setcsr(csr | 0x8040);   // FTZ | DAZ
 #endif
-    const int N = mPadded;
-    const float* a1 = mA1; const float* a2 = mA2; const float* cc = mC;
-    float* x1 = mX1; float* x0 = mX0;
-    const float* sk = mStrike; const float* ak = mAk; const float* bk = mBk;
-    const float* oL = mOutL; const float* oR = mOutR;
-    const bool nl = mTwoC > 0.0;
+    const int N = T.mPadded;
+    // (the hot loops are in stepModes / applyContact, where __restrict on parameters holds)
+    const float* __restrict a1 = T.mA1; const float* __restrict a2 = T.mA2; const float* __restrict cc = T.mC;
+    float* __restrict x1 = mX1; float* __restrict x0 = mX0;
+    const float* __restrict sk = T.mStrike; const float* __restrict ak = T.mAk; const float* __restrict bk = T.mBk;
+    const float* __restrict oL = T.mOutL; const float* __restrict oR = T.mOutR;
+    const bool nl = T.mTwoC > 0.0;
 
     for (int s = 0; s < n; ++s) {
         // stick force this sample
@@ -563,10 +688,10 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         const float sL = mNextL, sP = mNextP;
         mLastStrain = (double)(sL + sP);
         // f_k = -2C [ P a_k + 2 (L + P) b_k x_k ]
-        const float kA = nl ? (float)(-mTwoC) * sP : 0.0f;
-        const float kBraw = nl ? (float)(-mTwoC) * 2.0f * (sL + sP) : 0.0f;
+        const float kA = nl ? (float)(-T.mTwoC) * sP : 0.0f;
+        const float kBraw = nl ? (float)(-T.mTwoC) * 2.0f * (sL + sP) : 0.0f;
         // (hats keep the explicit update; there the clamp is the guard)
-        const float kB = std::min(mKbMax, std::max(mKbMin, kBraw));
+        const float kB = std::min(T.mKbMax, std::max(T.mKbMin, kBraw));
 
         float accOL[8] = {}, accOR[8] = {}, accL[8] = {}, accP[8] = {};
         // Strong stretch (a thin crash hit hard): the explicit update below goes unstable once the
@@ -584,11 +709,11 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         // Hysteresis: in at half the limit, out only at a fifth of it, so the update does not
         // flicker between the two forms (each re-entry re-seeds E from x, a small energy kick).
         const float in = mSavOn ? 0.2f : 0.5f;
-        const bool strong = nl && (kBraw < in * mKbMin || kBraw > in * mKbMax);
+        const bool strong = nl && (kBraw < in * T.mKbMin || kBraw > in * T.mKbMax);
         if (!strong) mSavOn = false;   // on the explicit update E is x's own; re-seed on return
         if (!kHat && strong) {
-            const float Cc = (float)(0.5 * mTwoC);
-            const float kL = (float)mTwoC * sL;           // +2 C L a_k
+            const float Cc = (float)(0.5 * T.mTwoC);
+            const float kL = (float)T.mTwoC * sL;           // +2 C L a_k
             if (!mSavOn) { mSavE = (double)sL + sP; mSavOn = true; }   // entering: E from x
             float accD[8] = {}, accG[8] = {};
             for (int i = 0; i < N; i += 8)
@@ -625,40 +750,13 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         } else if (kHat) {
             // as below, and each mode's rim products (rim cos / sin coefficient x new position),
             // written out here while vectorised, for the grouped sums
-            const float* rc = mRc; const float* rs = mRs;
-            float* pu = mPu; float* pv = mPv;
-            for (int i = 0; i < N; i += 8)
-                for (int l = 0; l < 8; ++l) {
-                    const int k = i + l;
-                    const float x  = x1[k];
-                    const float F  = Fs * sk[k] + kA * ak[k] + kB * bk[k] * x;
-                    const float xn = a1[k] * x + a2[k] * x0[k] + cc[k] * F;
-                    x0[k] = x;
-                    x1[k] = xn;
-                    const float v = xn - x;
-                    accOL[l] += v * oL[k];
-                    accOR[l] += v * oR[k];
-                    accL[l]  += ak[k] * xn;
-                    accP[l]  += bk[k] * xn * xn;
-                    pu[k] = rc[k] * xn;
-                    pv[k] = rs[k] * xn;
-                }
-        } else
-        for (int i = 0; i < N; i += 8)
-            for (int l = 0; l < 8; ++l) {
-                const int k = i + l;
-                const float x  = x1[k];
-                const float F  = Fs * sk[k] + kA * ak[k] + kB * bk[k] * x;
-                const float xn = a1[k] * x + a2[k] * x0[k] + cc[k] * F;
-                x0[k] = x;
-                x1[k] = xn;
-                const float v = xn - x;
-                accOL[l] += v * oL[k];
-                accOR[l] += v * oR[k];
-                accL[l]  += ak[k] * xn;
-                accP[l]  += bk[k] * xn * xn;
-            }
-        const int nSeg = (int)mSegB.size();
+            stepModes<true>(N, Fs, kA, kB, a1, a2, cc, sk, ak, bk, oL, oR, T.mRc, T.mRs,
+                            x1, x0, mPu, mPv, accOL, accOR, accL, accP);
+        } else {
+            stepModes<false>(N, Fs, kA, kB, a1, a2, cc, sk, ak, bk, oL, oR, nullptr, nullptr,
+                             x1, x0, nullptr, nullptr, accOL, accOR, accL, accP);
+        }
+        const int nSeg = (int)T.mSegB.size();
         if (kHat)   // the rim's cos / sin components, one pass over the modes grouped by m
             segAdd(mPu, mPv, mSegRC.data(), mSegRS.data());
         mNextL = 0.0f; mNextP = 0.0f;
@@ -668,7 +766,7 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
         if (kHat) {
             float w[kContacts] = {}, Fc[kContacts];
             for (int j = 0; j < kContacts; ++j)
-                w[j] = segDot(mSegCos[j].data(), mSegSin[j].data(), mSegRC.data(), mSegRS.data());
+                w[j] = segDot(T.mSegCos[j].data(), T.mSegSin[j].data(), mSegRC.data(), mSegRS.data());
             for (int j = 0; j < kContacts; ++j) mMaxRim = std::max(mMaxRim, (double)std::fabs(w[j]));
             solveContacts(w, Fc);
             ++mContactSamples;
@@ -683,17 +781,17 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                 // F = -c v / (1 + c G / dt), capped at mu N.
                 float Ft[kContacts] = {};
                 const double dt = 1.0 / mSampleRate;
-                segSums(mSc, mSs, x1, mSegSC1.data(), mSegSS1.data());
-                segSums(mSc, mSs, x0, mSegSC0.data(), mSegSS0.data());
+                segSums(T.mSc, T.mSs, x1, mSegSC1.data(), mSegSS1.data());
+                segSums(T.mSc, T.mSs, x0, mSegSC0.data(), mSegSS0.data());
                 for (int j = 0; j < kContacts; ++j) {
                     if (Fc[j] <= 0.0f) continue;
-                    const float* cj = mSegCos[j].data(); const float* sj = mSegSin[j].data();
+                    const float* cj = T.mSegCos[j].data(); const float* sj = T.mSegSin[j].data();
                     const double qf = segDot(cj, sj, mSegSC1.data(), mSegSS1.data());
                     const double qn = segDot(cj, sj, mSegSC0.data(), mSegSS0.data());
                     const double cap = kFriction * (double)Fc[j];
                     const double c   = cap / kSlipEps;
                     const double v   = (qf - qn) / dt;
-                    const double f   = -c * v / (1.0 + c * mGt[j] / dt);
+                    const double f   = -c * v / (1.0 + c * T.mGt[j] / dt);
                     Ft[j] = (float)std::max(-cap, std::min(cap, f));
                     mSumN += Fc[j]; mSumT += std::fabs(Ft[j]);
                 }
@@ -702,25 +800,18 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                 // Each group's share of the point forces (cos / sin components), then one pass:
                 // correct every mode's new position, the output, and the stretch sums.
                 float dL = 0.0f, dR = 0.0f, cLs = 0.0f, cPs = 0.0f;
-                const float* rc = mRc; const float* rs = mRs; const float* sc = mSc; const float* ssn = mSs;
+                const float* __restrict rc = T.mRc; const float* __restrict rs = T.mRs;
+                const float* __restrict sc = T.mSc; const float* __restrict ssn = T.mSs;
                 for (int q = 0; q < nSeg; ++q) {
                     float nC = 0.0f, nS = 0.0f, tC = 0.0f, tS = 0.0f;
                     for (int j = 0; j < kContacts; ++j) {
-                        const float cj = mSegCos[j][q], sj = mSegSin[j][q];
+                        const float cj = T.mSegCos[j][q], sj = T.mSegSin[j][q];
                         nC += Fc[j] * cj; nS += Fc[j] * sj;
                         tC += Ft[j] * cj; tS += Ft[j] * sj;
                     }
-                    float a0 = 0.0f, a1v = 0.0f, a2v = 0.0f, a3 = 0.0f;
-                    for (int k = mSegB[q]; k < mSegE[q]; ++k) {
-                        const float d = cc[k] * (tC * sc[k] + tS * ssn[k] - nC * rc[k] - nS * rs[k]);
-                        const float xn = x1[k] + d;
-                        x1[k] = xn;
-                        a0 += d * oL[k];
-                        a1v += d * oR[k];
-                        a2v += ak[k] * xn;
-                        a3 += bk[k] * xn * xn;
-                    }
-                    dL += a0; dR += a1v; cLs += a2v; cPs += a3;
+                    float acc4[4];
+                    applyContact(T.mSegB[q], T.mSegE[q], nC, nS, tC, tS, cc, rc, rs, sc, ssn, oL, oR, ak, bk, x1, acc4);
+                    dL += acc4[0]; dR += acc4[1]; cLs += acc4[2]; cPs += acc4[3];
                 }
                 corrL += dL; corrR += dR;
                 mNextL = cLs; mNextP = cPs;
@@ -732,13 +823,15 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                 // (running sums in locals: written to members inside the loop, they could alias
                 // x1 and would be stored on every step)
                 float cL = 0.0f, cR = 0.0f, nL = 0.0f, nP = 0.0f;
-                for (Sparse& sp : mClutch) {
+                for (int ci = 0; ci < 3; ++ci) {
+                    const Sparse& sp = T.mClutch[ci];
+                    double& prev = mClutchPrev[ci];
                     const size_t m = sp.idx.size();
                     if (m == 0) continue;
                     const int* idx = sp.idx.data(); const float* gg = sp.g.data();
                     float q = 0.0f;
                     for (size_t i = 0; i < m; ++i) q += gg[i] * x1[idx[i]];
-                    const float f = (float)(-sp.c * (((double)q - sp.prev) / dt) / (1.0 + sp.c * sp.G / dt));
+                    const float f = (float)(-sp.c * (((double)q - prev) / dt) / (1.0 + sp.c * sp.G / dt));
                     float qNew = 0.0f;
                     for (size_t i = 0; i < m; ++i) {
                         const int k = idx[i];
@@ -753,7 +846,7 @@ void ShellCymbal::run(float* outL, float* outR, int n) {
                         nP += bk[k] * (after * after - before * before);
                         qNew += gg[i] * after;
                     }
-                    sp.prev = qNew;
+                    prev = qNew;
                 }
                 corrL += cL; corrR += cR; mNextL += nL; mNextP += nP;
             }

@@ -531,6 +531,33 @@ static inline double renderResidual(DrumKitState* st, int n, const BiquadBP bp[]
     return y * rise;
 }
 
+// ---- Heads ----
+//
+// The batter heads of the snare, toms and kick are one type, chosen kit-wide (Head Type):
+//
+//   clear single-ply (0)   a bare 7-10 mil film: the lightest head, so for the same tension the
+//                          highest pitch, and the least internal loss: the longest, brightest ring;
+//   coated single-ply (0.5) the same film with a sprayed coating: ~15% more mass and a lossy skin
+//                          that eats the highs first (a steeper damping tilt);
+//   coated two-ply (1)     two films with a layer of air and oil between them that rub as the head
+//                          bends: ~70% more mass and a lot of loss, most of it at high frequencies:
+//                          short, fat and dark.
+//
+// Mass lowers every mode by 1 / sqrt(mass) at the same tension; the losses shorten the ring (a T60
+// factor) and tilt it (added to each drum's damping tilt). Values set by ear around those masses.
+struct HeadType { double fMul, t60Mul, tiltAdd; };
+static inline HeadType headType(Module* module) {
+    const double v = (double)module->getParamValue(DrumKitParamItemHeadType);
+    const double mass = v < 0.5 ? 1.0 + 0.30 * v : 1.15 + 1.10 * (v - 0.5);   // 1, 1.15, 1.7
+    return { 1.0 / std::sqrt(mass / 1.15),                                     // coated single = as before
+             v < 0.5 ? 1.25 - 0.5 * v : 1.0 - 0.8 * (v - 0.5),                  // 1.25, 1, 0.6
+             v < 0.5 ? -0.25 + 0.5 * v : 1.0 * (v - 0.5) };                     // -0.25, 0, +0.5
+}
+
+// Tension modulation (the pitch bend of a hard hit) goes as amplitude^2 / tension, and tension as
+// f0^2: a slacker head bends further. Each drum's bend is set at a reference tuning; this scales it.
+static inline double bendForTuning(double f0, double f0Ref) { const double r = f0Ref / f0; return r * r; }
+
 // ---- Shells ----
 //
 // A drum's shell is a short cylinder, and it rings: its lowest modes are the ring's bending modes,
@@ -602,7 +629,13 @@ static void setupShellRing(DrumKitState* st, double radiusInch, double metal) {
 
 // Set by ear (see coupleHeads): the snare-side head is thinner than the batter and conventionally
 // tuned well above it; a shallow shell makes the air spring stiff.
-static constexpr double kSnareResonantRatio = 1.5;    // wr / wb
+static constexpr double kSnareResonantRatio = 1.5;    // wr / wb, Snare Reso's centre
+// Snare Reso: the bottom (snare-side) head's tuning against the batter. Drummers keep it well above
+// the batter (a thin head, tight, so the wires respond); lower and the pair closes up: a fatter,
+// longer, less crisp drum.
+static inline double snareResoRatio(Module* module) {
+    return mapExp(module->getParamValue(DrumKitParamItemSnareReso), 1.1, 2.05);   // 0.5 -> ~1.5
+}
 static constexpr double kSnareResonantMass  = 0.6;    // mu
 static constexpr double kSnareAirSpring     = 0.5;    // ka / wb^2
 
@@ -636,8 +669,12 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     const bool   rimshot = (st->drum == DrumSnare2);
 
     // --- controls ---
-    const double f0      = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0);  // batter (0,1), in vacuo
-    const double t60     = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5);
+    const HeadType head  = headType(module);
+    const double f0Tune  = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0);
+    const double f0      = f0Tune * head.fMul;   // batter (0,1), in vacuo
+    const double t60     = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5) * head.t60Mul;
+    const float  tilt    = (float)(kSnareDampTilt + head.tiltAdd);
+    const double resoRatio = snareResoRatio(module);
     const double pos     = (double)module->getParamValue(DrumKitParamItemSnarePosition);
     const float  tension = module->getParamValue(DrumKitParamItemSnareTension);
     const double wiresLv = mapLin(module->getParamValue(DrumKitParamItemSnareWires), 0.0, kSnareWireLevel);
@@ -648,7 +685,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
 
     // --- mode tables ---
     Membrane::CoupledMode pair[2];
-    Membrane::coupleHeads(kSnareResonantRatio, kSnareResonantMass, kSnareAirSpring, pair);
+    Membrane::coupleHeads(resoRatio, kSnareResonantMass, kSnareAirSpring, pair);
     const double wireDamp = snareWireDamping(tension);
     double pairDamp[2];
     for (int i = 0; i < 2; ++i) {
@@ -674,7 +711,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     for (ModalBank* b : { &st->bank, &st->wireBank }) {
         b->invalidate();   // tables change under stable pointers
         b->setDecayT60((float)t60);
-        b->setDampTilt(kSnareDampTilt);
+        b->setDampTilt(tilt);
         b->setBrightness(0.0f);
     }
     st->bank.setMaterial(st->bodyMaterial);
@@ -689,7 +726,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     const BiquadBP tickBP = makeBandpass(rimshot ? 3200.0 : 5000.0, rimshot ? 1.4 : 0.6, sr);
     const double   tickTau   = rimshot ? kRimCrackTau : kStickTickTau;
     const double   tickLevel = rimshot ? kRimCrackLevel : kStickTickLevel;
-    const double   drop      = kSnarePitchDrop * (double)st->velAmp * (double)st->velAmp;
+    const double   drop      = kSnarePitchDrop * bendForTuning(f0Tune, 205.0) * (double)st->velAmp * (double)st->velAmp;
 
     float ex[kModalSubBlock], bL[kModalSubBlock], bR[kModalSubBlock], wL[kModalSubBlock], wR[kModalSubBlock];
     double t = (double)st->agePos / sr;
@@ -787,8 +824,10 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     const double c    = mapExp(module->getParamValue(DrumKitParamItemTomTune), kTomWaveSpeedLo, kTomWaveSpeedHi)
                       * size.tensionOffset;
     const double a    = size.radiusInch * 0.0254;
-    const double f0   = 2.40483 * c / (2.0 * M_PI * a);          // batter (0,1), in vacuo
-    const double t60  = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale;
+    const HeadType head = headType(module);
+    const double f0   = 2.40483 * c / (2.0 * M_PI * a) * head.fMul;   // batter (0,1), in vacuo
+    const double t60  = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale * head.t60Mul;
+    const float  tilt = (float)(kTomDampTilt + head.tiltAdd);
     const double rho  = std::max(0.02, std::min(0.9, 0.05 + 0.85 * (double)module->getParamValue(DrumKitParamItemTomPosition) + st->posJitter));
     const double reso = mapExp(module->getParamValue(DrumKitParamItemTomReso), 0.75, 1.5);   // wr / wb
     setupShellRing(st, size.radiusInch, 0.0);   // maple
@@ -809,13 +848,14 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     st->bank.invalidate();                      // table contents change under a stable pointer
     st->bank.setModeCount(st->bodyMaterial.count);
     st->bank.setDecayT60((float)t60);
-    st->bank.setDampTilt(kTomDampTilt);
+    st->bank.setDampTilt(tilt);
     st->bank.setBrightness(0.0f);
 
     // Bend: amplitude^2 of the (0,1) pair decays with time constant T60 / (2 ln 1000).
-    const double pairT60 = t60 * kTomAxisymDamp * std::pow(pair[0].ratio, -(double)kTomDampTilt);
+    const double pairT60 = t60 * kTomAxisymDamp * std::pow(pair[0].ratio, -(double)tilt);
     const double bendTau = pairT60 / (2.0 * kLn1000);
-    const double bend    = kTomBend * (double)st->velAmp * (double)st->velAmp;
+    const double bend    = kTomBend * bendForTuning(c / size.tensionOffset, std::sqrt(kTomWaveSpeedLo * kTomWaveSpeedHi))
+                         * (double)st->velAmp * (double)st->velAmp;
 
     const float    bodyGain = (float)(kTomBodyLevel * kOutScale) * level * kModalPanComp;
     const BiquadBP tickBP   = makeBandpass(4000.0, 0.7, sr);
@@ -823,7 +863,7 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     // Upper modes, above the table (see Residual above).
     BiquadBP residBP[DrumKitState::kResidualBands];
     double   residGain[DrumKitState::kResidualBands], residTau[DrumKitState::kResidualBands];
-    const int nr = setupResidual(st, f0, bodyEnergy, t60, (double)kTomDampTilt, residBP, residGain, residTau);
+    const int nr = setupResidual(st, f0, bodyEnergy, t60, (double)tilt, residBP, residGain, residTau);
     const double residScale = kTomBodyLevel * kOutScale * (double)level;
     const double contactSec = (double)st->strikeLen / sr;
 
@@ -887,6 +927,18 @@ static inline KickSpec kickSpec(DrumVoiceType drum) {
     return                        { 50.0, 0.12, 1.05, 0.60, 0.30 };   // 22", deeper
 }
 static constexpr double kKickResonantMass = 1.0;
+// The knobs on the spec: Kick Tune (batter tension, +-4 semitones around the spec), Kick Reso (the
+// front head against the batter), and the kit's head type. A slacker batter bends further.
+static inline KickSpec kickTuned(Module* module, DrumVoiceType drum) {
+    KickSpec k = kickSpec(drum);
+    const HeadType head = headType(module);
+    const double tune = mapExp(module->getParamValue(DrumKitParamItemKickTune), 0.794, 1.26);
+    k.f0   *= tune * head.fMul;
+    k.t60  *= head.t60Mul;
+    k.bend *= bendForTuning(tune, 1.0);
+    k.reso *= mapExp(module->getParamValue(DrumKitParamItemKickReso), 0.85, 1.18);   // 0.5 -> x1.0
+    return k;
+}
 static constexpr double kKickPortLoss     = 0.45;   // T60 factor on the pair's out-of-phase mode
 static constexpr double kKickMonopoleGain = 9.0;
 static constexpr double kKickHigherMonopole = 1.0;   // no boost: the (0,2), (0,3) rings largely cancel
@@ -898,9 +950,10 @@ static constexpr double kKickSlapHz       = 2600.0;
 static constexpr double kKickSlapTau      = 0.0009;
 static constexpr double kKickSlapLevel    = 0.45;
 
-static void renderKick(DrumKitState* st, float level, float* outL, float* outR, uint32_t count) {
+static void renderKick(DrumKitState* st, Module* module, float level, float* outL, float* outR, uint32_t count) {
     const double   sr   = st->sampleRate;
-    const KickSpec spec = kickSpec(st->drum);
+    const KickSpec spec = kickTuned(module, st->drum);
+    const float    tilt = (float)(kKickDampTilt + headType(module).tiltAdd);
 
     Membrane::CoupledMode pair[2];
     Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
@@ -912,10 +965,10 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
     st->bank.invalidate();
     st->bank.setModeCount(st->bodyMaterial.count);
     st->bank.setDecayT60((float)spec.t60);
-    st->bank.setDampTilt(kKickDampTilt);
+    st->bank.setDampTilt(tilt);
     st->bank.setBrightness(0.0f);
 
-    const double pairT60 = spec.t60 * kKickAxisymDamp * std::pow(pair[0].ratio, -(double)kKickDampTilt);
+    const double pairT60 = spec.t60 * kKickAxisymDamp * std::pow(pair[0].ratio, -(double)tilt);
     const double bendTau = pairT60 / (2.0 * kLn1000);
     const double bend    = spec.bend * (double)st->velAmp * (double)st->velAmp;
 
@@ -931,7 +984,7 @@ static void renderKick(DrumKitState* st, float level, float* outL, float* outR, 
 
     BiquadBP residBP[DrumKitState::kResidualBands];
     double   residGain[DrumKitState::kResidualBands], residTau[DrumKitState::kResidualBands];
-    const int nr = setupResidual(st, spec.f0, bodyEnergy, spec.t60, (double)kKickDampTilt, residBP, residGain, residTau);
+    const int nr = setupResidual(st, spec.f0, bodyEnergy, spec.t60, (double)tilt, residBP, residGain, residTau);
     const double residScale = kKickBodyLevel * kOutScale * (double)level;
     const double contactSec = (double)st->strikeLen / sr;
 
@@ -1570,10 +1623,11 @@ static void tuneReceivers(DrumKitShared* ks, Module* module) {
     Membrane::CoupledMode pair[2];
     double t60[2];
     {   // snare
-        const double f0  = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0);
-        const double t   = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5);
+        const HeadType hd = headType(module);
+        const double f0  = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0) * hd.fMul;
+        const double t   = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5) * hd.t60Mul;
         const double wd  = snareWireDamping(module->getParamValue(DrumKitParamItemSnareTension));
-        Membrane::coupleHeads(kSnareResonantRatio, kSnareResonantMass, kSnareAirSpring, pair);
+        Membrane::coupleHeads(snareResoRatio(module), kSnareResonantMass, kSnareAirSpring, pair);
         for (int i = 0; i < 2; ++i)
             t60[i] = t * kSnareAxisymDamp / (1.0 + wd * kSnareResonantMass * pair[i].s * pair[i].s)
                    * std::pow(pair[i].ratio, -(double)kSnareDampTilt);
@@ -1584,8 +1638,9 @@ static void tuneReceivers(DrumKitShared* ks, Module* module) {
         const TomSize size = tomSize(toms[k]);
         const double c   = mapExp(module->getParamValue(DrumKitParamItemTomTune), kTomWaveSpeedLo, kTomWaveSpeedHi)
                          * size.tensionOffset;
-        const double f0  = 2.40483 * c / (2.0 * M_PI * size.radiusInch * 0.0254);
-        const double t   = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale;
+        const HeadType hd = headType(module);
+        const double f0  = 2.40483 * c / (2.0 * M_PI * size.radiusInch * 0.0254) * hd.fMul;
+        const double t   = mapExp(module->getParamValue(DrumKitParamItemTomRing), 0.25, 2.5) * size.ringScale * hd.t60Mul;
         const double reso = mapExp(module->getParamValue(DrumKitParamItemTomReso), 0.75, 1.5);
         Membrane::coupleHeads(reso, kTomResonantMass, size.airSpring, pair);
         for (int i = 0; i < 2; ++i) {
@@ -1595,7 +1650,7 @@ static void tuneReceivers(DrumKitShared* ks, Module* module) {
         setReceiver(ks->rx[1 + k], sr, f0, pair, t60);
     }
     {   // kick (the 22")
-        const KickSpec spec = kickSpec(DrumKick);
+        const KickSpec spec = kickTuned(module, DrumKick);
         Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
         const double damp[2] = { 1.0, kKickPortLoss };
         for (int i = 0; i < 2; ++i)
@@ -1824,7 +1879,7 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
     const bool isTom   = (st->drum == DrumTomLow || st->drum == DrumTomMid || st->drum == DrumTomHigh);
 
     if (st->playing && isKick) {
-        renderKick(st, level, outL, outR, count);
+        renderKick(st, module, level, outL, outR, count);
     } else if (st->playing && isSnare) {
         renderSnare(st, module, level, outL, outR, count);
     } else if (st->playing && isTom) {

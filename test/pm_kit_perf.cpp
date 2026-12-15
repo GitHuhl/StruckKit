@@ -56,7 +56,7 @@ static Load renderTimed(const std::vector<Hit>& hitsIn, double seconds, const Pa
    setVM(vm, MIDIParamItemVoiceCount, 16);
    setVM(vm, MIDIParamItemChannelFilterValue, 0);
    setVM(vm, MIDIParamItemGroupFilterValue, 0);
-   setVM(vm, MIDIParamItemVoiceStealAlgorithm, VoiceStealAlgorithmOldest);
+   setVM(vm, MIDIParamItemVoiceStealAlgorithm, VoiceStealAlgorithmQuietest);
    setVM(vm, MIDIParamItemFreeRun, 0);
    setVM(vm, MIDIParamItemLegato, 0);
    for (const auto& p : params)

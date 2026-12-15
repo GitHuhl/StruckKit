@@ -162,7 +162,26 @@ void VoiceManager::noteOn(const pm::UmpMessage& msg) {
         // No active voice: fall through to normal allocation below.
     }
 
-    Voice* voice = findVoiceForMessage(msg);
+    // A re-hit of a note that is still sounding (or ringing out) goes to the voice that holds it:
+    // a drum struck again while it rings takes the new stroke on top of its motion, as a real one
+    // does, rather than a second copy of the drum starting from rest beside it (which also doubles
+    // the cost of every repeated note).
+    Voice* voice = nullptr;
+    for (auto& v : voices) {
+        if (v && v->isActive() && v->canBeStolen() && v->voiceStateManager.currentNote() == (int)msg.note) {
+            voice = v.get();
+            break;
+        }
+    }
+    if (voice) {
+        auto it = std::find(pedalSustainedVoiceIDs.begin(), pedalSustainedVoiceIDs.end(), voice->id);
+        if (it != pedalSustainedVoiceIDs.end()) pedalSustainedVoiceIDs.erase(it);
+        voice->voiceStateManager.setPedalSustained(false);
+        voice->copyParamsFrom(*referenceVoice);
+        voice->handleMIDIMessage(msg);
+        return;
+    }
+    voice = findVoiceForMessage(msg);
     bool stolen = false;
     if (!voice) {
         voice = findFreeVoice();
@@ -311,8 +330,10 @@ void VoiceManager::process(uint32_t frameCount, float *left, float *right)
     std::fill_n(left, frameCount, 0.f);
     std::fill_n(right, frameCount, 0.f);
 
-    uint32_t maxVoices = uint32_t(voiceManagerParamByEnum(MIDIParamItemVoiceCount));
-    
+    // once per chunk, before any voice: shared cross-voice state advances here (e.g. the drum kit's
+    // coupling bus)
+    sharedStateRegistry.beginBlock(activeCount(), frameCount);
+
     for (size_t i = 0; i < voices.size(); ++i) {
         auto& v = voices[i];
         if (!v) continue;
@@ -402,6 +423,13 @@ Voice* VoiceManager::stealVoice(const pm::UmpMessage& msg) {
             break;
         case VoiceStealAlgorithmFurthest:
             stolen = furthest(msg);
+            break;
+        case VoiceStealAlgorithmQuietest:
+            for (auto& voice : voices) {
+                if (!voice->voiceStateManager.canBeStolen()) continue;
+                if (!stolen || voice->voiceStateManager.recentPeak() < stolen->voiceStateManager.recentPeak())
+                    stolen = voice.get();
+            }
             break;
         }
         if (stolen) {

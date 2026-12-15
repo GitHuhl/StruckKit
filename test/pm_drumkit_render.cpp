@@ -487,6 +487,25 @@ int main(int argc, char** argv) {
          writeWav(outDir + "/kick_beater_hard.wav", render(kk, 2.6, { { DrumKitParamItemKickBeater, 1.0f } }));
       }
 
+      // Heads and tuning study: a snare-and-toms phrase with clear single-ply, coated and coated
+      // two-ply heads; then the kick tuned low (more bend) and high, with its front head low and high.
+      {
+         std::vector<Hit> ph;
+         const uint8_t notes[6] = { 64, 64, 71, 69, 67, 60 };
+         for (int i = 0; i < 6; ++i) ph.push_back({ 0.1 + 0.3 * i, notes[i], (uint16_t)0xF000 });
+         const char* names[3] = { "clear", "coated", "twoply" };
+         for (int h = 0; h < 3; ++h)
+            writeWav(outDir + "/heads_" + names[h] + ".wav", render(ph, 3.5, { { DrumKitParamItemHeadType, 0.5f * h } }));
+         std::vector<Hit> kk;
+         for (int i = 0; i < 2; ++i) kk.push_back({ 0.1 + 0.8 * i, 60, (uint16_t)0xFFFF });
+         writeWav(outDir + "/kick_tune_low.wav",  render(kk, 1.8, { { DrumKitParamItemKickTune, 0.0f } }));
+         writeWav(outDir + "/kick_tune_high.wav", render(kk, 1.8, { { DrumKitParamItemKickTune, 1.0f } }));
+         writeWav(outDir + "/kick_reso_low.wav",  render(kk, 1.8, { { DrumKitParamItemKickReso, 0.0f } }));
+         writeWav(outDir + "/kick_reso_high.wav", render(kk, 1.8, { { DrumKitParamItemKickReso, 1.0f } }));
+         writeWav(outDir + "/snare_reso_low.wav", render(ph, 1.0, { { DrumKitParamItemSnareReso, 0.0f } }));
+         writeWav(outDir + "/snare_reso_high.wav", render(ph, 1.0, { { DrumKitParamItemSnareReso, 1.0f } }));
+      }
+
       // Coupling study: the kick alone, then a tom fill into the kick, with the drums' coupling
       // (Sympathy) off and on. The difference is what the resting snare (wires) and toms add.
       {

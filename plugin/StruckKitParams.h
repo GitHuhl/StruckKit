@@ -47,6 +47,10 @@ enum ParamIndex {
    kParamSympathy,       // coupling between the drums: none, 0.5 as a real kit rings (snare buzz, tom ring), 1 twice that
    kParamSnareShell,     // snare shell: wood (maple) <-> metal (brass)
    kParamKickBeater,     // kick beater face: felt <-> hard plastic / wood
+   kParamKickTune,       // kick batter tension, +-4 semitones
+   kParamKickReso,       // kick front head against the batter
+   kParamSnareReso,      // snare-side head against the batter
+   kParamHeadType,       // batter heads: clear single-ply <-> coated <-> coated two-ply
    kParamCount
 };
 
@@ -99,6 +103,10 @@ static constexpr ParamSpec kParams[kParamCount] = {
    {"Sympathy",       "sympathy",      "", 0.0f, 1.0f, 0.5f,   false, false},
    {"Snare Shell",    "snareShell",    "", 0.0f, 1.0f, 0.0f,   false, false},
    {"Kick Beater",    "kickBeater",    "", 0.0f, 1.0f, 0.0f,   false, false},
+   {"Kick Tune",      "kickTune",      "", 0.0f, 1.0f, 0.5f,   false, false},
+   {"Kick Reso",      "kickReso",      "", 0.0f, 1.0f, 0.5f,   false, false},
+   {"Snare Reso",     "snareReso",     "", 0.0f, 1.0f, 0.5f,   false, false},
+   {"Head Type",      "headType",      "", 0.0f, 1.0f, 0.5f,   false, false},
 };
 
 // Polyphony choices for kParamVoices; the oldest voice is stolen beyond the count. 16 (the default)

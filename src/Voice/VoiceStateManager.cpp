@@ -159,6 +159,11 @@ void VoiceStateManager::process(uint32_t frameCount, Voice *voice, float *outLef
     Module* finalModule = voice->getFinalModule();
     float *inLeft = finalModule->output.first->data;
     float *inRight = finalModule->output.second->data;
+    {
+        float pk = 0.0f;
+        for (uint32_t i = 0; i < frameCount; ++i) pk = std::max(pk, std::max(std::fabs(inLeft[i]), std::fabs(inRight[i])));
+        peakHold = std::max(pk, peakHold * (float)std::exp(-(double)frameCount / (0.12 * sampleRate)));
+    }
 
     switch (state) {
     case VoiceState::Inactive:

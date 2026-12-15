@@ -300,6 +300,7 @@ enum VoiceStealAlgorithm : NSUInteger {
    VoiceStealAlgorithmHighest,
    VoiceStealAlgorithmClosest,
    VoiceStealAlgorithmFurthest,
+   VoiceStealAlgorithmQuietest,   // the voice with the lowest recent output peak (drums: a ringing-out tail, not a loud crash)
 };
 
 // --- StruckSynth: Strike (exciter) -------------------------------------------------------

@@ -61,7 +61,7 @@ public:
         double maxStickSpeed = 10.0;     // m/s at velocity 1
 
         // hi-hat: a rigid bottom cymbal under the rim (see process): the top rim meets it at
-        // kContacts points around the circumference, through a Hertz contact.
+        // kContacts (8) points around the circumference, through a Hertz contact.
         bool   hat           = false;
         double hatGapMm      = 20.0;     // rest gap rim -> bottom; < 0 = pressed together
         double hatTiltMm     = 0.3;      // the clutch's tilt: the gap varies by +- this around the rim
@@ -117,7 +117,7 @@ private:
 public:
     static constexpr int kMaxModes = 4096;
     #ifndef SHELL_CONTACTS
-#define SHELL_CONTACTS 3
+#define SHELL_CONTACTS 8
 #endif
     static constexpr int kContacts = SHELL_CONTACTS;
 private:

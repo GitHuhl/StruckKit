@@ -57,11 +57,6 @@ constexpr double kBottomThick     = 1.25;
 constexpr double kBottomMaxHz     = 12000.0;
 constexpr double kBottomRadiation = 0.6;
 constexpr int    kBottomBudget    = 1024;
-// Top hat cymbal on its clutch (estimates): the lift against the foot on the pedal spring, the
-// rocking on the clutch felts, and how damped the felt leaves them.
-constexpr double kRigidLiftHz = 30.0;
-constexpr double kRigidTiltHz = 60.0;
-constexpr double kRigidQ      = 2.0;
 
 inline uint32_t hashMode(uint32_t seed, int m, int n) {
     uint32_t h = seed * 0x9E3779B1u ^ (uint32_t)(m * 0x85EBCA77u) ^ (uint32_t)(n * 0xC2B2AE3Du);
@@ -89,7 +84,8 @@ bool ShellCymbal::Config::operator==(const Config& o) const {
         && lossFactor == o.lossFactor && maxT60 == o.maxT60 && strikeRadius == o.strikeRadius
         && maxFreq == o.maxFreq && maxModes == o.maxModes && nonlinear == o.nonlinear && seed == o.seed
         && tipMass == o.tipMass && maxStickSpeed == o.maxStickSpeed && hat == o.hat
-        && hatGapMm == o.hatGapMm && hatTiltMm == o.hatTiltMm && hatPressN == o.hatPressN;
+        && hatGapMm == o.hatGapMm && hatTiltMm == o.hatTiltMm && hatPressN == o.hatPressN
+        && hatLiftHz == o.hatLiftHz && hatTiltHz == o.hatTiltHz && hatClutchQ == o.hatClutchQ;
 }
 
 void ShellCymbal::configure(const Config& c) {
@@ -255,7 +251,7 @@ void ShellCymbal::rebuild() {
         const double massX = kDensity * h * a * a;
         const double lift = 1.0 / std::sqrt(M_PI), tilt = 2.0 / std::sqrt(M_PI);
         struct Rigid { double f, q; int kind; };   // kind 0 lift, 1 tilt cos, 2 tilt sin
-        const Rigid rig[3] = { { kRigidLiftHz, kRigidQ, 0 }, { kRigidTiltHz, kRigidQ, 1 }, { kRigidTiltHz * 1.07, kRigidQ, 2 } };
+        const Rigid rig[3] = { { c.hatLiftHz, c.hatClutchQ, 0 }, { c.hatTiltHz, c.hatClutchQ, 1 }, { c.hatTiltHz * 1.07, c.hatClutchQ, 2 } };
         for (const Rigid& g : rig) {
             const double w = 2.0 * M_PI * g.f;
             const double r = std::exp(-w / (2.0 * g.q) * dt);

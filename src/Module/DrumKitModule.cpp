@@ -1181,6 +1181,9 @@ static constexpr double kHatLevel        = 0.55;
 // shoulder with the arm behind it, the tip for hats and bow strokes.
 static constexpr double kShellCrashLevel    = 1.3;    // x mass relative to a 20" at 0.85 mm, see renderCymbal
 static constexpr double kShellHatLevel      = 2.2;
+static constexpr double kShellRideLevel     = 4.6;
+static constexpr double kShellHatPressN     = 60.0;   // N: a foot holding the hat closed (estimate)
+static constexpr double kShellHatTiltMm     = 0.25;   // the clutch's tilt across the rim (estimate)
 static constexpr double kShellShoulderMass  = 0.08;   // kg
 static constexpr double kShellShoulderSpeed = 10.0;   // m/s at velocity 1
 static constexpr double kShellTipMass       = 0.03;
@@ -1250,7 +1253,7 @@ static void cymbalSetup(Module* module, DrumVoiceType drum, Cymbal::Config& c,
 
 // Which cymbals run on the shell model.
 static inline bool usesShell(DrumVoiceType d) {
-    return d == DrumCrash1 || d == DrumCrash2 || d == DrumHatOpen;
+    return isCymbal(d);   // all of them: crashes, ride, and the hi-hat in every pedal position
 }
 
 // The shell model's configuration from the same knobs (and the Cymbal setup they map to).
@@ -1262,9 +1265,31 @@ static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config&
     c.maxT60       = cc.maxT60;
     c.strikeRadius = cc.strikeRadius;
     c.seed         = cc.seed;
-    c.hat          = false;   // the open hat never touches its bottom cymbal
-    if (drum == DrumHatOpen) {
+    c.hat          = false;   // the open hat never touches its bottom cymbal: no contact to run
+    if (isHiHat(drum)) {
         c.tipMass = kShellTipMass;
+        c.maxStickSpeed = kShellTipSpeed;
+        // The felts and the contact shape the decay, not a T60 cap: give every pedal position the
+        // open hat's cap and let the physics close it down.
+        c.maxT60 = kHatOpenMaxT60;
+        const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
+        if (drum == DrumHatClosed) {
+            c.hat = true;
+            c.hatPressN = kShellHatPressN;
+        } else if (drum == DrumHatHalf) {
+            // Half-open: the rims a fraction of a millimetre apart, the clutch's tilt bringing one
+            // side to just touching (so no settling is needed: the rest state is untouched), and
+            // the foot light. Sizzle: a smaller gap and a looser clutch (the top rocks lower and
+            // longer, so it clatters in bursts rather than buzzing).
+            c.hat = true;
+            c.hatTiltMm  = kShellHatTiltMm;
+            c.hatGapMm   = kShellHatTiltMm + 0.6 * (1.0 - sizzle);
+            c.hatLiftHz  = 30.0 + (12.0 - 30.0) * sizzle;
+            c.hatTiltHz  = 60.0 + (22.0 - 60.0) * sizzle;
+            c.hatClutchQ = 2.0 + (7.0 - 2.0) * sizzle;
+        }
+    } else if (isRide(drum)) {
+        c.tipMass = kShellTipMass;          // tip on the bow / bell
         c.maxStickSpeed = kShellTipSpeed;
     } else {
         // Stroke: the shoulder on the edge with the arm behind it (0) to the tip on the bow (1).
@@ -1310,7 +1335,7 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
     // 14" would sit ~7 dB over a 20" at the same knob; scaling by mass (area x thickness, relative
     // to a 20" at 0.85 mm) keeps them level-matched as a kit and leaves the tone to the physics.
     const double shellArea = (double)c.diameterInch * c.diameterInch / 400.0 * (c.thicknessMm / 0.85);
-    double familyLevel = shell ? (hat ? kShellHatLevel : kShellCrashLevel * shellArea)
+    double familyLevel = shell ? (hat ? kShellHatLevel : isRide(st->drum) ? kShellRideLevel : kShellCrashLevel * shellArea)
                        : hat ? kHatLevel : isRide(st->drum) ? kRideLevel : kCrashLevel;
     if (st->drum == DrumCrash1 || st->drum == DrumCrash2)
         familyLevel *= 1.0 - kTipTrim * (double)module->getParamValue(DrumKitParamItemCrashStroke);
@@ -1437,7 +1462,6 @@ const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t coun
             st->wires.reset();
             st->cymbal.reset();
             st->shell.reset();
-        st->shell.reset();
             st->bankDrum = st->drum;
         }
         startStrike(st);

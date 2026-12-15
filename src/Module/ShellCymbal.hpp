@@ -140,12 +140,9 @@ private:
         alignas(32) float mOutL[kMaxModes] = {}, mOutR[kMaxModes] = {};                 // velocity -> output
         float  mKbMin = -1.0e30f, mKbMax = 1.0e30f;   // stability clamp on the stretch stiffness
         double mTwoC = 0.0;               // 2 C (N/m^2 * m^2 = N.m): force scale of the stretch
-        // hi-hat contact: per mode, rim and rim-slip shape on cos(m theta) / sin(m theta); modes grouped by m
-        alignas(32) float mRc[kMaxModes] = {}, mRs[kMaxModes] = {}, mSc[kMaxModes] = {}, mSs[kMaxModes] = {};
-        std::vector<int>   mSegB, mSegE, mSegM;                     // groups: [begin, end), m
-        std::vector<float> mSegCos[kContacts], mSegSin[kContacts];  // cos / sin(m theta_j) per group (padded to 8)
-        // the same, per contact point, dense (the per-sample loops use these: fused into the
-        // vectorised update, they cost less than the grouped sums; shared, so no memory per voice)
+        // hi-hat contact: modes [0, mNContact) take part (padded to 8; the rest are zero below)
+        int    mNContact = 0;
+        // per contact point, dense (fused into the vectorised update; shared, so no memory per voice)
         alignas(32) float mRim[kContacts][kMaxModes] = {};    // phi_k at each contact point on the rim (gap sign)
         alignas(32) float mSlip[kContacts][kMaxModes] = {};   // in-plane slip there per unit x_k
         double mGt[kContacts] = {};                                 // sum_k c_k slip_jk^2
@@ -177,11 +174,7 @@ private:
     float  mLastPeak = 0.0f;              // largest |output| of the last process() call
 
     // hi-hat contact, this voice's own state
-    std::vector<float> mSegRC, mSegRS, mSegSC1, mSegSS1, mSegSC0, mSegSS0;   // scratch, per group
-    alignas(32) float mPu[kMaxModes] = {}, mPv[kMaxModes] = {};   // scratch: rim products per mode
-    float segDot(const float* c, const float* s, const float* C, const float* S) const;
-    void segAdd(const float* u, const float* v, float* C, float* S) const;
-    void segSums(const float* c, const float* s, const float* x, float* C, float* S) const;
+    alignas(32) float mPu[kMaxModes] = {};   // scratch: contact force per mode
     double mPrevSlipPos[kContacts] = {};                  // slip coordinate at the end of last sample
     double mClutchPrev[3] = {};                           // each clutch coordinate at the last sample
     double mGap[kContacts] = {};                          // m, current (settle() ramps it)

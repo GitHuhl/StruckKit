@@ -128,6 +128,8 @@ private:
     alignas(32) float mStrike[kMaxModes] = {};                                      // phi_k at the strike point
     alignas(32) float mAk[kMaxModes] = {}, mBk[kMaxModes] = {};                     // stretch coupling
     alignas(32) float mOutL[kMaxModes] = {}, mOutR[kMaxModes] = {};                 // velocity -> output
+    bool   mSavOn = false;                // the auxiliary stretch E is live (strong path)
+    double mSavE = 0.0;                   // E at the last half step
     long   mStrongSamples = 0;            // samples run on the conservative update (introspection)
     float  strikeForceAt(int pos) const;
     float  mKbMin = -1.0e30f, mKbMax = 1.0e30f;   // stability clamp on the stretch stiffness

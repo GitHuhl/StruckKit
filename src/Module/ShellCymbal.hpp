@@ -144,6 +144,10 @@ private:
         alignas(32) float mRc[kMaxModes] = {}, mRs[kMaxModes] = {}, mSc[kMaxModes] = {}, mSs[kMaxModes] = {};
         std::vector<int>   mSegB, mSegE, mSegM;                     // groups: [begin, end), m
         std::vector<float> mSegCos[kContacts], mSegSin[kContacts];  // cos / sin(m theta_j) per group (padded to 8)
+        // the same, per contact point, dense (the per-sample loops use these: fused into the
+        // vectorised update, they cost less than the grouped sums; shared, so no memory per voice)
+        alignas(32) float mRim[kContacts][kMaxModes] = {};    // phi_k at each contact point on the rim (gap sign)
+        alignas(32) float mSlip[kContacts][kMaxModes] = {};   // in-plane slip there per unit x_k
         double mGt[kContacts] = {};                                 // sum_k c_k slip_jk^2
         Sparse mClutch[3];                // felt clutch: up-down (m = 0 modes), tilt about x and y (m = 1)
         double mGapTarget[kContacts] = {};

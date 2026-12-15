@@ -443,6 +443,10 @@ enum DrumKitParamItem : NSUInteger {
    DrumKitParamItemSympathy,      // coupling between the drums: 0 none, 0.5 as a real kit rings, 1 twice that
    DrumKitParamItemSnareShell,    // snare shell: wood (maple) <-> metal (brass)
    DrumKitParamItemKickBeater,    // kick beater face: felt <-> hard plastic / wood
+   DrumKitParamItemKickTune,      // kick batter tension, +-4 semitones
+   DrumKitParamItemKickReso,      // kick front head against the batter: low <-> high
+   DrumKitParamItemSnareReso,     // snare-side head against the batter: low <-> high
+   DrumKitParamItemHeadType,      // batter heads: clear single-ply <-> coated <-> coated two-ply
 };
 
 // Per-parameter constants (portable): the source for CLAP clap_param_info generation.

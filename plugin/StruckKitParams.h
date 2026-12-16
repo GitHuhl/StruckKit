@@ -51,6 +51,7 @@ enum ParamIndex {
    kParamKickReso,       // kick front head against the batter
    kParamSnareReso,      // snare-side head against the batter
    kParamHeadType,       // batter heads: clear single-ply <-> coated <-> coated two-ply
+   kParamRimKey,         // what the snare's rim key plays: rimshot / cross-stick / rim click
    kParamCount
 };
 
@@ -107,6 +108,7 @@ static constexpr ParamSpec kParams[kParamCount] = {
    {"Kick Reso",      "kickReso",      "", 0.0f, 1.0f, 0.5f,   false, false},
    {"Snare Reso",     "snareReso",     "", 0.0f, 1.0f, 0.42f,   false, false},
    {"Head Type",      "headType",      "", 0.0f, 1.0f, 0.35f,   false, false},
+   {"Rim Key",        "rimKey",        "", 0.0f, 2.0f, 0.0f,    false, true },
 };
 
 // Polyphony choices for kParamVoices; the oldest voice is stolen beyond the count. 16 (the default)

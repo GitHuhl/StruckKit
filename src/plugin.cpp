@@ -76,13 +76,15 @@ inline float clampParam(uint32_t index, double value) {
     return float(value);
 }
 
-// Dropdown labels for the two choice params, as the UI shows them.
+// Dropdown labels for the choice params, as the UI shows them.
 constexpr const char* kKeyMapChoiceNames[] = { "StruckKit", "GM", nullptr };
+constexpr const char* kRimKeyChoiceNames[] = { "Rimshot", "Cross-stick", "Rim click", nullptr };
 constexpr const char* kVoiceChoiceList[]   = { kVoiceChoiceNames[0], kVoiceChoiceNames[1],
                                                kVoiceChoiceNames[2], kVoiceChoiceNames[3], nullptr };
 
 const char* const* choicesFor(uint32_t index) {
     if (index == uint32_t(kParamKeyMap)) return kKeyMapChoiceNames;
+    if (index == uint32_t(kParamRimKey)) return kRimKeyChoiceNames;
     if (index == uint32_t(kParamVoices)) return kVoiceChoiceList;
     return nullptr;
 }
@@ -185,6 +187,7 @@ AUParameterAddress vmAddress(uint32_t paramIndex) {
         DrumKitParamItemKickReso,
         DrumKitParamItemSnareReso,
         DrumKitParamItemHeadType,
+        DrumKitParamItemRimKey,
     };
     if (paramIndex >= uint32_t(kParamCount) || paramIndex == uint32_t(kParamVoices))
         return 0;

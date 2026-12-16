@@ -38,6 +38,7 @@ enum DrumVoiceType : int {
     DrumNone = 0,
     DrumKick, DrumKick2,
     DrumSnare, DrumSnare2,            // Snare2 is the rimshot
+    DrumSnareCross, DrumSnareRimClick, // the rim key's other strokes (Rim Key)
     DrumTomLow, DrumTomMid, DrumTomHigh,
     DrumCrash1, DrumCrash2,
     DrumHatOpen, DrumHatHalf, DrumHatClosed,
@@ -252,6 +253,8 @@ struct DrumKitState {
             return y;
         }
     } shellRing;
+    ShellRing hoopRing;     // snare: the steel hoop's own ring modes (rim strokes)
+    ShellRing stickModes;   // snare: the stick's own bending modes (rim strokes)
 
     // Noise bandpass filter states (stick tick / rim crack).
     double   nz1 = 0.0, nz2 = 0.0;
@@ -325,6 +328,10 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
                          hardSec = 0.0009;  softSec = 0.0030; break;
         case DrumSnare:  hardSec = 0.0005;  softSec = 0.0015; break;
         case DrumSnare2: hardSec = 0.00025; softSec = 0.00025; force = 2.3; break;
+        // Wood on steel: the shaft across the hoop (cross-stick) and the tip on its edge (rim
+        // click) are far briefer contacts than tip on head (set by ear).
+        case DrumSnareCross:    hardSec = 0.00012; softSec = 0.00030; force = 1.0; break;
+        case DrumSnareRimClick: hardSec = 0.00008; softSec = 0.00020; force = 0.8; break;
         // Hands are soft and heavy next to a stick: fingers on a conga stay in contact a few ms,
         // the bongo's quick finger snap less. Timbales, cowbell, agogo and blocks are stick on
         // something hard; claves are wood on wood, the triangle a steel beater on steel (set by ear).
@@ -612,6 +619,65 @@ static void setupShellRing(DrumKitState* st, double radiusInch, double metal) {
     R.n = k;
 }
 
+// ---- Hoop and stick (the snare's rim strokes) ----
+//
+// The counter hoop is a second ring, steel and thin (a 2.3 mm triple flange, ~14.2" across): the
+// same bending-mode law as the shell, so its modes are spread like n (n^2 - 1), from a few tens of
+// Hz up through the kHz, and it barely loses energy except into the lugs and the head (Q ~ 120,
+// set by ear). A thin ring radiates poorly at low frequency, more so than the shell.
+//
+// The stick is a free-free bar while it rings (hickory, 406 x 14.5 mm): bending modes at
+// 22.37 / (2 pi L^2) * sqrt(E / rho) * d / 4 times 1, 2.756, 5.404, 8.933, about 340, 930, 1820,
+// 3000 Hz. The hand holding it damps it hard (T60s set by ear); it is a thin radiator, so its
+// fundamental is weak. On a normal stroke the stick barely sounds; laid across the hoop it is a
+// large part of the cross-stick's "knock".
+
+static constexpr double kHoopC = 5100.0, kHoopH = 0.0023, kHoopRadiusInch = 7.1, kHoopQ = 120.0;
+
+static void setupHoopRing(DrumKitState* st) {
+    DrumKitState::ShellRing& R = st->hoopRing;
+    const double sr = st->sampleRate;
+    const double a  = kHoopRadiusInch * 0.0254;
+    const double base = kHoopC * kHoopH / (2.0 * M_PI * a * a * std::sqrt(12.0));
+    int k = 0;
+    for (int n = 2; k < DrumKitState::ShellRing::kModes; ++n) {
+        const double f = base * n * (n * n - 1.0) / std::sqrt(n * n + 1.0);
+        if (f > std::min(12000.0, 0.45 * sr)) break;
+        if (f < 40.0) continue;
+        const double w = 2.0 * M_PI * f / sr;
+        const double r = std::exp(-w / (2.0 * kHoopQ));
+        R.a1[k] = (float)(2.0 * r * std::cos(w));
+        R.a2[k] = (float)(-r * r);
+        R.b[k]  = (float)std::sin(w);   // struck directly: unit impulse -> unit ring amplitude
+        R.w[k]  = (float)(f / (f + 1500.0)) / std::sqrt((double)(n - 1));   // fewer high modes per blow
+        ++k;
+    }
+    R.n = k;
+}
+
+// grip: how hard the hand damps the stick, 1 = a cross-stick's palm-and-fingers hold
+static void setupStickModes(DrumKitState* st, double grip) {
+    static constexpr double kRatio[4] = { 1.0, 2.756, 5.404, 8.933 };
+    static constexpr double kT60[4]   = { 0.035, 0.050, 0.040, 0.030 };   // set by ear
+    const double L = 0.406, d = 0.0145, E = 15.0e9, rho = 800.0;
+    const double f1 = 22.37 / (2.0 * M_PI * L * L) * std::sqrt(E / rho) * d / 4.0;
+    DrumKitState::ShellRing& R = st->stickModes;
+    const double sr = st->sampleRate;
+    int k = 0;
+    for (int i = 0; i < 4; ++i) {
+        const double f = f1 * kRatio[i];
+        if (f > 0.45 * sr) break;
+        const double w = 2.0 * M_PI * f / sr;
+        const double r = std::exp(-kLn1000 / (kT60[i] / grip * sr));
+        R.a1[k] = (float)(2.0 * r * std::cos(w));
+        R.a2[k] = (float)(-r * r);
+        R.b[k]  = (float)std::sin(w);   // struck directly: unit impulse -> unit ring amplitude
+        R.w[k]  = (float)(f / (f + 500.0));
+        ++k;
+    }
+    R.n = k;
+}
+
 // ---- Snare ----
 //
 // A two-headed drum with wires on the bottom head, built from the physics in MembraneModes.hpp
@@ -628,8 +694,15 @@ static void setupShellRing(DrumKitState* st, double radiusInch, double metal) {
 //   stick         the stick's contact time follows velocity, and a faint broadband tick covers
 //                 the head's modes above the table and the stick's own impact.
 //
-// E is a normal stroke at the Position knob's radius; F is a rimshot: struck at the edge, always
-// a hard contact, with the stick's crack on the rim.
+// E is a normal stroke at the Position knob's radius; F, the rim key, is one of three (Rim Key):
+//
+//   rimshot      struck at the edge, head and hoop together, always a hard contact, with the
+//                stick's crack on the rim;
+//   cross-stick  the stick laid across the head, palm resting on it, the shaft knocked down onto
+//                the hoop: the hoop, the shell and the stick ring; the head is driven only through
+//                the stick lying on it, and the palm mutes it;
+//   rim click    the tip on the hoop's edge with the head untouched: hoop, shell and stick, and
+//                the head (and so the wires) only through the bearing edge, faintly.
 
 // Set by ear (see coupleHeads): the snare-side head is thinner than the batter and conventionally
 // tuned well above it; a shallow shell makes the air spring stiff.
@@ -669,25 +742,42 @@ static constexpr double kStickTickLevel   = 0.10;
 static constexpr double kRimCrackTau      = 0.003;  // s
 static constexpr double kRimCrackLevel    = 0.40;
 
+// Rim strokes (set by ear): how much of the strike reaches the head, where, how the palm mutes it,
+// and how hard the hoop, shell and stick are driven.
+struct RimStroke { double headDrive, rho, t60Mul, shellDrive, hoopLevel, stickLevel, grip, tickHz, tickQ, tickTau, tickLevel; };
+static constexpr RimStroke kCrossStick = { 0.30, 0.45, 0.30, 8.0, 0.15, 0.6, 1.0, 1600.0, 1.0, 0.0012, 0.07 };
+static constexpr RimStroke kRimClick   = { 0.04, 0.97, 1.00, 3.0, 0.25, 0.3, 0.6, 4200.0, 1.2, 0.0006, 0.20 };
+
 static void renderSnare(DrumKitState* st, Module* module, float level,
                         float* outL, float* outR, uint32_t count) {
     const double sr      = st->sampleRate;
     const bool   rimshot = (st->drum == DrumSnare2);
+    const RimStroke* rs  = (st->drum == DrumSnareCross) ? &kCrossStick
+                         : (st->drum == DrumSnareRimClick) ? &kRimClick : nullptr;
 
     // --- controls ---
     const HeadType head  = headType(module);
     const double f0Tune  = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0);
     const double f0      = f0Tune * head.fMul;   // batter (0,1), in vacuo
-    const double t60     = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5) * head.t60Mul;
+    const double t60     = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5) * head.t60Mul
+                         * (rs ? rs->t60Mul : 1.0);
     const float  tilt    = (float)(kSnareDampTilt + head.tiltAdd);
     const double resoRatio = snareResoRatio(module);
     const double pos     = (double)module->getParamValue(DrumKitParamItemSnarePosition);
     const float  tension = module->getParamValue(DrumKitParamItemSnareTension);
     const double wiresLv = mapLin(module->getParamValue(DrumKitParamItemSnareWires), 0.0, kSnareWireLevel);
-    const double rho     = rimshot ? kSnareRimshotRho : std::max(0.02, std::min(0.9, 0.05 + 0.85 * pos + st->posJitter));
+    const double rho     = rs ? rs->rho : rimshot ? kSnareRimshotRho : std::max(0.02, std::min(0.9, 0.05 + 0.85 * pos + st->posJitter));
     setupShellRing(st, 7.0, (double)module->getParamValue(DrumKitParamItemSnareShell));   // 14"
     const float  shellGain = (float)(kShellLevel * kSnareBodyLevel * kOutScale) * level;
-    const float  rimDrive  = rimshot ? (float)kShellRimDrive : 0.0f;
+    const float  rimDrive  = rimshot ? (float)kShellRimDrive : rs ? (float)rs->shellDrive : 0.0f;
+    const float  headDrive = rs ? (float)rs->headDrive : 1.0f;
+    float hoopGain = 0.0f, stickGain = 0.0f;
+    if (rs) {
+        setupHoopRing(st);
+        setupStickModes(st, rs->grip);
+        hoopGain  = (float)(rs->hoopLevel  * kSnareBodyLevel * kOutScale) * level;
+        stickGain = (float)(rs->stickLevel * kSnareBodyLevel * kOutScale) * level;
+    }
 
     // --- mode tables ---
     Membrane::CoupledMode pair[2];
@@ -743,12 +833,13 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     // --- render ---
     const float bodyGain = (float)(kSnareBodyLevel * kOutScale) * level * kModalPanComp;
     const float wireGain = (float)(wiresLv * kOutScale) * level;
-    const BiquadBP tickBP = makeBandpass(rimshot ? 3200.0 : 5000.0, rimshot ? 1.4 : 0.6, sr);
-    const double   tickTau   = rimshot ? kRimCrackTau : kStickTickTau;
-    const double   tickLevel = rimshot ? kRimCrackLevel : kStickTickLevel;
+    const BiquadBP tickBP = rs ? makeBandpass(rs->tickHz, rs->tickQ, sr)
+                               : makeBandpass(rimshot ? 3200.0 : 5000.0, rimshot ? 1.4 : 0.6, sr);
+    const double   tickTau   = rs ? rs->tickTau : rimshot ? kRimCrackTau : kStickTickTau;
+    const double   tickLevel = rs ? rs->tickLevel : rimshot ? kRimCrackLevel : kStickTickLevel;
     const double   drop      = kSnarePitchDrop * bendForTuning(f0Tune, 205.0) * (double)st->velAmp * (double)st->velAmp;
 
-    float ex[kModalSubBlock], bL[kModalSubBlock], bR[kModalSubBlock], wL[kModalSubBlock], wR[kModalSubBlock];
+    float ex[kModalSubBlock], exHead[kModalSubBlock], bL[kModalSubBlock], bR[kModalSubBlock], wL[kModalSubBlock], wR[kModalSubBlock];
     double t = (double)st->agePos / sr;
 
     for (uint32_t base = 0; base < count; base += kModalSubBlock) {
@@ -759,8 +850,9 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
         st->wireBank.setFundamental(fNow);
 
         renderStrike(st, ex, n);
-        st->bank.processBlock(ex, bL, bR, n);
-        st->wireBank.processBlock(ex, wL, wR, n);
+        for (int i = 0; i < n; ++i) exHead[i] = ex[i] * headDrive;
+        st->bank.processBlock(exHead, bL, bR, n);
+        st->wireBank.processBlock(exHead, wL, wR, n);
 
         for (int i = 0; i < n; ++i) {
             t = (double)st->agePos / sr;
@@ -775,7 +867,10 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
             const float hit = (float)(tick * level * kOutScale
                                       + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
 
-            const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i]) + rimDrive * ex[i]) * shellGain;
+            float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i]) + rimDrive * ex[i]) * shellGain;
+            if (rs) {   // the hoop and the stick ring under the blow
+                shell += st->hoopRing.tick(ex[i]) * hoopGain + st->stickModes.tick(ex[i]) * stickGain;
+            }
             outL[base + i] = bL[i] * bodyGain + wire + hit + shell;
             outR[base + i] = bR[i] * bodyGain + wire + hit + shell;
             st->agePos++;
@@ -1567,7 +1662,8 @@ static constexpr float  kCoupleSilence   = 1.0e-7f;
 static inline int coupleSourceOf(DrumVoiceType d) {
     switch (d) {
         case DrumKick: case DrumKick2:   return kCoupleSrcKick;
-        case DrumSnare: case DrumSnare2: return kCoupleSrcSnare;
+        case DrumSnare: case DrumSnare2:
+        case DrumSnareCross: case DrumSnareRimClick: return kCoupleSrcSnare;
         case DrumTomLow:                 return kCoupleSrcTom;
         case DrumTomMid:                 return kCoupleSrcTom + 1;
         case DrumTomHigh:                return kCoupleSrcTom + 2;
@@ -1834,6 +1930,11 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
     st->pendingVel     = (float)message.velocity / 65535.0f;   // MIDI 2.0 16-bit
 
     st->drum = drumForNote(st->pendingNote, module->getParamValueAsInt(DrumKitParamItemKeyMap));
+    if (st->drum == DrumSnare2) {   // the rim key: rimshot, cross-stick or rim click
+        const int rk = (int)std::lround(module->getParamValue(DrumKitParamItemRimKey));
+        if (rk == 1) st->drum = DrumSnareCross;
+        else if (rk == 2) st->drum = DrumSnareRimClick;
+    }
     if (st->drum == DrumNone) {      // a key this map leaves silent
         st->pendingTrigger = false;
         st->playing = false;
@@ -1903,6 +2004,8 @@ static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
             st->cymbal.reset();
             st->shell.reset();
             st->shellRing.reset();
+            st->hoopRing.reset();
+            st->stickModes.reset();
             st->bankDrum = st->drum;
         }
         startStrike(st);
@@ -1920,7 +2023,8 @@ static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
 
     // ---- Per-drum synthesis --------------------------------------------------
     const bool isKick  = (st->drum == DrumKick  || st->drum == DrumKick2);
-    const bool isSnare = (st->drum == DrumSnare || st->drum == DrumSnare2);
+    const bool isSnare = (st->drum == DrumSnare || st->drum == DrumSnare2
+                          || st->drum == DrumSnareCross || st->drum == DrumSnareRimClick);
     const bool isTom   = (st->drum == DrumTomLow || st->drum == DrumTomMid || st->drum == DrumTomHigh);
 
     if (st->playing && isKick) {

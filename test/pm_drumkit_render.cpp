@@ -316,6 +316,8 @@ int main(int argc, char** argv) {
    report("ring 0", E, 0xC000, { { DrumKitParamItemSnareRing, 0.0f } });
    report("ring 1", E, 0xC000, { { DrumKitParamItemSnareRing, 1.0f } });
    report("rimshot, vel 1.0", F, 0xFFFF, {});
+   report("cross-stick, vel 1.0", F, 0xFFFF, { { DrumKitParamItemRimKey, 1.0f } });
+   report("rim click, vel 1.0", F, 0xFFFF, { { DrumKitParamItemRimKey, 2.0f } });
 
    std::printf("Toms:\n");
    const uint8_t G = 67, A = 69, B = 71;
@@ -431,6 +433,29 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 24; ++i) { seq.push_back({ t, E, (uint16_t)(0x3000 + i * 0x0700) }); t += 0.045; }
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
+
+      // Rim strokes: the rim key at four velocities as a rimshot, cross-stick and rim click; then a
+      // bossa-style cross-stick groove (kick, closed hat eighths, cross-stick on the clave pattern).
+      {
+         const char* names[3] = { "rimshot", "crossstick", "rimclick" };
+         for (int k = 0; k < 3; ++k) {
+            std::vector<Hit> rs;
+            double tr = 0.0;
+            for (uint16_t v : { 0x3000, 0x6000, 0xA000, 0xFFFF }) { rs.push_back({ tr, F, v }); tr += 0.5; }
+            writeWav(outDir + "/rim_" + names[k] + ".wav", render(rs, tr + 0.5, { { DrumKitParamItemRimKey, (float)k } }));
+         }
+         std::vector<Hit> g;
+         const double e = 60.0 / 120.0 / 2.0;   // eighths at 120 BPM
+         const int clave[] = { 0, 3, 6, 10, 12 };
+         for (int bar = 0; bar < 4; ++bar) {
+            const double b0 = bar * 8 * e;
+            for (int i = 0; i < 8; ++i) g.push_back({ b0 + i * e, 70, (uint16_t)(i % 2 ? 0x5000 : 0x8000) });
+            g.push_back({ b0, 60, 0xA000 }); g.push_back({ b0 + 3 * e, 60, 0x6000 });
+            g.push_back({ b0 + 4 * e, 60, 0xA000 }); g.push_back({ b0 + 7 * e, 60, 0x6000 });
+            for (int c : clave) if ((c / 8) == (bar % 2)) g.push_back({ b0 + (c % 8) * e, F, 0xC000 });
+         }
+         writeWav(outDir + "/crossstick_groove.wav", render(g, 4 * 8 * e + 1.0, { { DrumKitParamItemRimKey, 1.0f } }));
+      }
 
       // Rock beat: 8 bars at 100 BPM, every hi-hat position. Kick on 1 and 3 (plus the and-of-3
       // in even bars), snare on 2 and 4. Bars 1-4: closed eighths accented on the beat, an open

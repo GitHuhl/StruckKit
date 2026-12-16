@@ -447,6 +447,7 @@ enum DrumKitParamItem : NSUInteger {
    DrumKitParamItemKickReso,      // kick front head against the batter: low <-> high
    DrumKitParamItemSnareReso,     // snare-side head against the batter: low <-> high
    DrumKitParamItemHeadType,      // batter heads: clear single-ply <-> coated <-> coated two-ply
+   DrumKitParamItemRimKey,        // what the snare's rim key plays: 0 rimshot, 1 cross-stick, 2 rim click
 };
 
 // Per-parameter constants (portable): the source for CLAP clap_param_info generation.

@@ -261,7 +261,7 @@ static const ModuleParamConstants drumKitConstants[] = {
    {"crashStroke",   DrumKitParamItemCrashStroke,   0, 0, nullptr, 0.0f, 1.0f, 0.20f, 0},
    // Snare
    {"snareTune",     DrumKitParamItemSnareTune,     0, 0, nullptr, 0.0f, 1.0f, 0.45f, 0},
-   {"snareRing",     DrumKitParamItemSnareRing,     0, 0, nullptr, 0.0f, 1.0f, 0.40f, 0},
+   {"snareRing",     DrumKitParamItemSnareRing,     0, 0, nullptr, 0.0f, 1.0f, 0.55f, 0},
    {"snarePosition", DrumKitParamItemSnarePosition, 0, 0, nullptr, 0.0f, 1.0f, 0.35f, 0},
    {"snareTension",  DrumKitParamItemSnareTension,  0, 0, nullptr, 0.0f, 1.0f, 0.50f, 0},
    {"snareWires",    DrumKitParamItemSnareWires,    0, 0, nullptr, 0.0f, 1.0f, 0.60f, 0},

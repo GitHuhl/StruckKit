@@ -19,7 +19,7 @@
 //  One strand alone gives a regular tick; a real snare has 20-42, lying at different radii (so they
 //  see different head amplitudes) and with slightly different tensions, so their impacts interleave
 //  into a dense rattle. This class runs kStrands (16) of them, and each landing rings that
-//  strand.s own coil modes (damped hard while it lies on the head), so the rattle is steel, not hiss.
+//  strand's own coil modes (damped hard while it lies on the head), so the rattle is steel, not hiss.
 //
 //  What falls out, without scripting any of it: the rattle is locked to the head's vibration; it
 //  grows with how hard the drum is hit; and it stops on its own, fairly abruptly, once the head's

@@ -162,7 +162,7 @@ static inline uint32_t chokeGroupForDrum(DrumVoiceType drum) {
 
 // ---- Kick synthesis ----
 
-static constexpr double kOutScale      = 0.85;    // leave a little headroom (the coupling and shells add a little)
+static constexpr double kOutScale      = 0.8;     // leave a little headroom (the coupling and shells add a little)
 // Per-hit variation (set by ear: a steady player, not a sloppy one): +-2% of the stroke's force and
 // +-0.03 of the head's radius between strokes.
 static constexpr float  kHitVelJitter  = 0.02f;
@@ -319,7 +319,7 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
         // stiffens as it is crushed, so a hard stroke is a markedly briefer (brighter) contact.
         case DrumKick: case DrumKick2:
                          hardSec = 0.0009;  softSec = 0.0030; break;
-        case DrumSnare:  hardSec = 0.00025; softSec = 0.0010; break;
+        case DrumSnare:  hardSec = 0.0005;  softSec = 0.0015; break;
         case DrumSnare2: hardSec = 0.00025; softSec = 0.00025; force = 2.3; break;
         // Hands are soft and heavy next to a stick: fingers on a conga stay in contact a few ms,
         // the bongo's quick finger snap less. Timbales, cowbell, agogo and blocks are stick on
@@ -645,7 +645,8 @@ static constexpr double kSnareAirSpring     = 0.5;    // ka / wb^2
 // consequences, both set by ear in size: m = 0 modes are louder in the sound than their share of
 // the head's motion, and they lose their energy to the air sooner (the short life of a drum's
 // (0,1) "thud").
-static constexpr double kSnareMonopoleGain = 2.2;
+static constexpr double kSnareMonopoleGain = 6.0;
+static constexpr double kSnareDriveRefMonopole = 2.2;   // see the wire drive in renderSnare
 static constexpr double kSnareAxisymDamp   = 0.7;
 // Set by ear: higher modes lose energy faster in general; wires pressing on the resonant head
 // damp whatever moves it, in proportion to that head's share of the mode's energy (mu s^2), more
@@ -656,8 +657,8 @@ static inline double snareWireDamping(double tension) { return 0.3 + 0.9 * tensi
 static constexpr double kSnareRimshotRho  = 0.92;
 static constexpr double kSnarePitchDrop   = 0.04;   // tension modulation at a full-velocity hit
 static constexpr double kSnarePitchTau    = 0.025;
-static constexpr double kSnareBodyLevel   = 0.42;
-static constexpr double kSnareWireLevel   = 0.65;   // at Wires = 1
+static constexpr double kSnareBodyLevel   = 0.46;
+static constexpr double kSnareWireLevel   = 0.64;   // at Wires = 1
 static constexpr double kStickTickTau     = 0.0004; // s
 static constexpr double kStickTickLevel   = 0.10;
 static constexpr double kRimCrackTau      = 0.003;  // s
@@ -691,6 +692,10 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     for (int i = 0; i < 2; ++i) {
         pairDamp[i] = 1.0 / (1.0 + wireDamp * kSnareResonantMass * pair[i].s * pair[i].s);
     }
+    // The wire drive is calibrated against the body's energy at the original monopole gain (2.2):
+    // the monopole boost is how loudly the head RADIATES, not how far it moves, so it must not
+    // shrink the head motion the wires see.
+    const double driveEnergy = fillHeadModes(st, rho, pair, pairDamp, kSnareDriveRefMonopole, kSnareAxisymDamp);
     const double bodyEnergy = fillHeadModes(st, rho, pair, pairDamp, kSnareMonopoleGain, kSnareAxisymDamp);
     const int    nb         = st->bodyMaterial.count;
 
@@ -705,7 +710,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     // or the separation threshold would mean different things at different strike radii.
     double wireEnergy = 0.0;
     for (int i = 0; i < 2; ++i) wireEnergy += (double)st->wireModes[i].amp * st->wireModes[i].amp;
-    const double wireScale = (bodyEnergy > 0.0) ? std::sqrt(wireEnergy / bodyEnergy) : 0.0;
+    const double wireScale = (driveEnergy > 0.0) ? std::sqrt(wireEnergy / driveEnergy) : 0.0;
     const double headScale = wireScale * 1.41421356;   // undo the wire bank's centre pan (spread 0)
 
     for (ModalBank* b : { &st->bank, &st->wireBank }) {
@@ -719,6 +724,13 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     st->wireBank.setMaterial(st->wireMaterial);
     st->wireBank.setModeCount(2);
     st->wires.setTension(tension);
+
+    // Upper modes of the batter, above the table (see Residual): the head's dense crack.
+    BiquadBP residBP[DrumKitState::kResidualBands];
+    double   residGain[DrumKitState::kResidualBands], residTau[DrumKitState::kResidualBands];
+    const int nr = setupResidual(st, f0, bodyEnergy, t60, (double)tilt, residBP, residGain, residTau);
+    const double residScale = kSnareBodyLevel * kOutScale * (double)level;
+    const double contactSec = (double)st->strikeLen / sr;
 
     // --- render ---
     const float bodyGain = (float)(kSnareBodyLevel * kOutScale) * level * kModalPanComp;
@@ -752,7 +764,8 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
                 tick = biquadTick(tickBP, lcgBipolar(st->rng), st->nz1, st->nz2)
                      * std::exp(-t / tickTau) * tickLevel * st->velAmp;
             }
-            const float hit = (float)(tick * level * kOutScale);
+            const float hit = (float)(tick * level * kOutScale
+                                      + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
 
             const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i]) + rimDrive * ex[i]) * shellGain;
             outL[base + i] = bL[i] * bodyGain + wire + hit + shell;
@@ -945,7 +958,7 @@ static constexpr double kKickHigherMonopole = 1.0;   // no boost: the (0,2), (0,
 static constexpr double kKickAxisymDamp   = 0.85;
 static constexpr float  kKickDampTilt     = 1.1f;   // the pillow eats the highs
 static constexpr double kKickStrikeRho    = 0.12;   // the beater hits near the centre
-static constexpr double kKickBodyLevel    = 0.62;
+static constexpr double kKickBodyLevel    = 0.56;
 static constexpr double kKickSlapHz       = 2600.0;
 static constexpr double kKickSlapTau      = 0.0009;
 static constexpr double kKickSlapLevel    = 0.45;

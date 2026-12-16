@@ -18,8 +18,8 @@
 //
 //  One strand alone gives a regular tick; a real snare has 20-42, lying at different radii (so they
 //  see different head amplitudes) and with slightly different tensions, so their impacts interleave
-//  into a dense rattle. This class runs kStrands (16) of them, and each landing also knocks a
-//  small shared bank of the coils' own resonances, so the rattle rings like steel rather than hiss.
+//  into a dense rattle. This class runs kStrands (16) of them, and each landing rings that
+//  strand.s own coil modes (damped hard while it lies on the head), so the rattle is steel, not hiss.
 //
 //  What falls out, without scripting any of it: the rattle is locked to the head's vibration; it
 //  grows with how hard the drum is hit; and it stops on its own, fairly abruptly, once the head's
@@ -32,7 +32,7 @@
 //  (positive = out of the drum, towards the wires) and mixes the returned wire sound.
 //
 //  PROVENANCE: the contact mechanics are physical. The strand count, spreads, wire resonance
-//  filters, impact grain length and the tension -> (fw, p) mapping are set by ear, and marked.
+//  coil mode table, contact time and the tension -> (fw, p) mapping are set by ear, and marked.
 //
 
 #ifndef SnareWires_hpp
@@ -76,19 +76,18 @@ public:
         for (int k = 0; k < kHeadModes; ++k) mX1[k] = mX0[k] = 0.0;
         for (Strand& s : mStrands) { s.pos = 0.0; s.vel = 0.0; s.inContact = true; }
         mHeadPrev = 0.0;
-        mGrain = 0.0;
-        mHp1 = mHp2 = mBpA1 = mBpA2 = mBpB1 = mBpB2 = 0.0;
-        mImpulse = 0.0;
-        for (int i = 0; i < kCoilModes; ++i) mCoil1[i] = mCoil2[i] = 0.0;
+        for (int i = 0; i < kCoilModes; ++i)
+            for (int k = 0; k < kStrands; ++k) mY1[i][k] = mY2[i][k] = 0.0f;
+        for (int k = 0; k < kStrands; ++k) mHit[k] = 0.0f;
     }
 
     // Is the rattle over (no strand in flight, no impact energy left ringing)?
     bool isQuiet(double threshold = 1.0e-6) const {
         for (const Strand& s : mStrands) if (!s.inContact) return false;
-        for (int i = 0; i < kCoilModes; ++i) if (std::fabs(mCoil1[i]) >= threshold) return false;
+        for (int i = 0; i < kCoilModes; ++i)
+            for (int k = 0; k < kStrands; ++k) if (std::fabs(mY1[i][k]) >= threshold) return false;
         for (int k = 0; k < mNHead; ++k) if (std::fabs(mX1[k]) >= threshold) return false;
-        return mGrain < threshold && std::fabs(mHp1) < threshold && std::fabs(mBpA1) < threshold
-            && std::fabs(mBpB1) < threshold;
+        return true;
     }
 
     // One sample. `head` is the resonant head's displacement (out of the drum, towards the wires).
@@ -125,10 +124,7 @@ public:
                 if (!s.inContact) {
                     const double closing = (hv - s.vel) * mSampleRate;
                     if (closing > 0.0) {
-                        mGrain   += closing * kImpactGain;
-                        // The same landing knocks the coils themselves: an impulse, alternating in
-                        // sign strand to strand since they strike the bundle from either side.
-                        mImpulse += closing * kImpactGain * ((k & 1) ? -1.0 : 1.0);
+                        mHit[k] += (float)(closing * kImpactGain);
                     }
                 }
                 // The head carries the strand: whatever changes the strand's velocity to the head's
@@ -162,66 +158,61 @@ public:
             mX1[q] = xn;
         }
 
-        // Each impact excites a short grain of noise through the strands' resonances.
-        mGrain *= mGrainDecay;
-        const double x  = noise() * mGrain;
-        const double hp = tick(mHpf, x, mHp1, mHp2);
-        const double a  = tick(mBpA, x, mBpA1, mBpA2);
-        const double b  = tick(mBpB, x, mBpB1, mBpB2);
-        // ...and rings the coils' own resonances: a few damped steel modes, shared by every strand.
-        double coil = 0.0;
-        const double imp = mImpulse;
-        mImpulse = 0.0;
+        // Each landing rings that strand's own coil: steel hitting a plastic film for tens of
+        // microseconds (a contact that flat to ~10 kHz, rolled off above: see updateFilters), so
+        // an impulse into the strand's modes. A strand lying on the head is damped by it; one in
+        // flight rings freely (the buzz's tails). Laid out mode by mode across the 16 strands, so
+        // each row vectorises.
+        float coil = 0.0f;
+        alignas(32) float onHead[kStrands];
+        for (int k = 0; k < kStrands; ++k) onHead[k] = mStrands[k].inContact ? 1.0f : 0.0f;
         for (int i = 0; i < kCoilModes; ++i) {
-            const double y = mCoilB[i] * imp + mCoilA1[i] * mCoil1[i] - mCoilA2[i] * mCoil2[i];
-            mCoil2[i] = mCoil1[i];
-            mCoil1[i] = y;
-            coil += y;
+            float* __restrict y1 = mY1[i]; float* __restrict y2 = mY2[i];
+            const float* a1f = mA1f[i]; const float* a2f = mA2f[i]; const float* a1c = mA1c[i]; const float* a2c = mA2c[i];
+            const float* bi = mBi[i];
+            float acc = 0.0f;
+            for (int k = 0; k < kStrands; ++k) {
+                const float c  = onHead[k];
+                const float a1 = a1f[k] + c * (a1c[k] - a1f[k]);
+                const float a2 = a2f[k] + c * (a2c[k] - a2f[k]);
+                float y = bi[k] * mHit[k] + a1 * y1[k] - a2 * y2[k];
+                if (std::fabs(y) < 1.0e-20f) y = 0.0f;
+                y2[k] = y1[k];
+                y1[k] = y;
+                acc += mSign[k] * y;
+            }
+            coil += acc;
         }
-        return (float)(kNoiseMix * (0.55 * hp + 0.8 * a + 0.5 * b) + kCoilMix * coil + kHeadMix * headOut);
+        for (int k = 0; k < kStrands; ++k) mHit[k] = 0.0f;
+        return (float)(kCoilMix * coil + kHeadMix * headOut);
     }
 
 private:
     struct Strand { double pos = 0.0, vel = 0.0; bool inContact = true; };
-    struct Biquad { double b0, b1, b2, a1, a2; };
 
-    static double tick(const Biquad& f, double x, double& z1, double& z2) {
-        const double y = f.b0 * x + z1;
-        z1 = f.b1 * x - f.a1 * y + z2;
-        z2 = f.b2 * x - f.a2 * y;
-        return y;
-    }
 
-    double noise() {
-        mRng = mRng * 1664525u + 1013904223u;
-        return (double)((int32_t)(mRng >> 8) - 8388608) / 8388608.0;
-    }
 
-    static Biquad bandpass(double fc, double q, double sr) {
-        const double w = 2.0 * M_PI * fc / sr, c = std::cos(w), al = std::sin(w) / (2.0 * q), a0 = 1.0 + al;
-        return { al / a0, 0.0, -al / a0, -2.0 * c / a0, (1.0 - al) / a0 };
-    }
-    static Biquad highpass(double fc, double q, double sr) {
-        const double w = 2.0 * M_PI * fc / sr, c = std::cos(w), al = std::sin(w) / (2.0 * q), a0 = 1.0 + al;
-        return { (1.0 + c) / 2.0 / a0, -(1.0 + c) / a0, (1.0 + c) / 2.0 / a0, -2.0 * c / a0, (1.0 - al) / a0 };
-    }
 
-    // Set by ear: the wires' sound is bright and dense; a broad high-pass for the hiss of many
-    // strands plus two soft resonances for the coils' colour.
     void updateFilters() {
-        mHpf = highpass(1800.0, 0.7, mSampleRate);
-        mBpA = bandpass(4200.0, 0.9, mSampleRate);
-        mBpB = bandpass(7500.0, 1.1, mSampleRate);
-        mGrainDecay = std::exp(-1.0 / (kGrainSec * mSampleRate));
-        // Two-pole resonators y = b x + 2r cos(w) y1 - r^2 y2, scaled to a unit-ish peak.
-        for (int i = 0; i < kCoilModes; ++i) {
-            const double w = 2.0 * M_PI * std::fmin(kCoilHz[i], 0.45 * mSampleRate) / mSampleRate;
-            const double r = std::exp(-6.9078 / (kCoilT60[i] * mSampleRate));   // ln(1000)
-            mCoilA1[i] = 2.0 * r * std::cos(w);
-            mCoilA2[i] = r * r;
-            mCoilB[i]  = (1.0 - r * r) * std::sin(w) * kCoilGain[i];
-        }
+        // Each strand's coil modes: the shared set, detuned strand to strand by its own tension
+        // and its own length and winding (each mode takes one of the strands' spreads, +-20%),
+        // driven through the contact's spectrum: a Hann force pulse of kContactSec.
+        for (int i = 0; i < kCoilModes; ++i)
+            for (int k = 0; k < kStrands; ++k) {
+                const double f  = std::fmin(kCoilHz[i] * kTuneSpread[(k + 5 * i) % kStrands], 0.45 * mSampleRate);
+                const double w  = 2.0 * M_PI * f / mSampleRate;
+                const double rf = std::exp(-6.9078 / (kCoilT60[i] * mSampleRate));
+                const double rc = std::exp(-6.9078 / (kCoilT60[i] * kOnHeadT60 * mSampleRate));
+                mA1f[i][k] = (float)(2.0 * rf * std::cos(w)); mA2f[i][k] = (float)(rf * rf);
+                mA1c[i][k] = (float)(2.0 * rc * std::cos(w)); mA2c[i][k] = (float)(rc * rc);
+                const double x = f * kContactSec;   // Hann pulse spectrum, 1 at DC
+                const double hann = (x < 1e-6) ? 1.0
+                    : std::fabs(std::sin(M_PI * x) / (M_PI * x * (1.0 - x * x + 1e-9)));
+                mBi[i][k] = (float)((1.0 - rf * rf) * std::sin(w) * kCoilGain[i] * hann);
+            }
+        for (int k = 0; k < kStrands; ++k) mSign[k] = (k & 1) ? -1.0f : 1.0f;   // either side of the bundle
     }
+
 
     // Set by ear: tension raises the strands' own frequency and their preload together, as
     // tightening the strainer does. Displacements are in the head units DrumKit feeds in (~0.1 at
@@ -312,28 +303,30 @@ private:
     // Set by ear: the coiled strands' own ringing. Inharmonic (a helix under tension is a stiff,
     // dispersive spring), bright, and short: steel in contact with a damped head rings for tens
     // of milliseconds, not seconds.
-    static constexpr int    kCoilModes = 6;
-    static constexpr double kCoilHz[kCoilModes]   = { 2350.0, 3170.0, 4480.0, 5730.0, 7390.0, 9610.0 };
-    static constexpr double kCoilT60[kCoilModes]  = { 0.090, 0.075, 0.060, 0.050, 0.040, 0.030 };
-    static constexpr double kCoilGain[kCoilModes] = { 1.00, 0.90, 0.85, 0.70, 0.55, 0.40 };
-    static constexpr double kCoilMix  = 2.5;   // set by ear: coil ringing vs the impact hiss
-    static constexpr double kNoiseMix = 0.9;
+    static constexpr int    kCoilModes = 10;
+    static constexpr double kCoilHz[kCoilModes]   = { 2350.0, 3170.0, 4480.0, 5730.0, 7390.0, 9610.0,
+                                                      11200.0, 12900.0, 14600.0, 16500.0 };
+    static constexpr double kCoilT60[kCoilModes]  = { 0.090, 0.075, 0.060, 0.050, 0.040, 0.030,
+                                                      0.026, 0.023, 0.020, 0.018 };
+    static constexpr double kCoilGain[kCoilModes] = { 1.00, 0.95, 0.95, 0.90, 0.90, 0.85,
+                                                      0.85, 0.80, 0.75, 0.70 };
+    static constexpr double kCoilMix    = 70.0;    // set by ear: the strands' radiation
+    static constexpr double kContactSec = 6.0e-5;  // steel on a plastic film (Hertz, estimate)
+    static constexpr double kOnHeadT60  = 0.3;     // a strand lying on the head: its ring times this
 
     static constexpr double kImpactGain = 1.0 / 800.0;   // set by ear: per (unit/s) of closing speed
-    static constexpr double kGrainSec   = 0.0012;        // set by ear: one impact's noise grain
 
     double   mSampleRate = 48000.0;
     float    mTension    = -1.0f;   // forces the first setTension through
     double   mK[kStrands] = {}, mDamp[kStrands] = {}, mPreload[kStrands] = {};
     Strand   mStrands[kStrands];
     double   mHeadPrev = 0.0;
-    double   mGrain = 0.0, mGrainDecay = 0.0;
-    Biquad   mHpf{}, mBpA{}, mBpB{};
-    double   mHp1 = 0, mHp2 = 0, mBpA1 = 0, mBpA2 = 0, mBpB1 = 0, mBpB2 = 0;
-    uint32_t mRng = 0x5EED5A1Eu;
-    double   mImpulse = 0.0;
-    double   mCoilA1[kCoilModes] = {}, mCoilA2[kCoilModes] = {}, mCoilB[kCoilModes] = {};
-    double   mCoil1[kCoilModes] = {}, mCoil2[kCoilModes] = {};
+    // per coil mode, per strand: free and on-head coefficients, drive, state
+    alignas(32) float mA1f[kCoilModes][kStrands] = {}, mA2f[kCoilModes][kStrands] = {};
+    alignas(32) float mA1c[kCoilModes][kStrands] = {}, mA2c[kCoilModes][kStrands] = {};
+    alignas(32) float mBi[kCoilModes][kStrands] = {};
+    alignas(32) float mY1[kCoilModes][kStrands] = {}, mY2[kCoilModes][kStrands] = {};
+    alignas(32) float mHit[kStrands] = {}, mSign[kStrands] = {};
 };
 
 #endif /* SnareWires_hpp */

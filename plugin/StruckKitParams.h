@@ -100,13 +100,13 @@ static constexpr ParamSpec kParams[kParamCount] = {
    {"Perc Decay",     "percDecay",     "", 0.0f, 1.0f, 0.50f,  false, false},
    // Master (appended)
    {"Voices",         "voices",        "", 0.0f, 3.0f, 1.0f,   false, true },
-   {"Sympathy",       "sympathy",      "", 0.0f, 1.0f, 0.5f,   false, false},
-   {"Snare Shell",    "snareShell",    "", 0.0f, 1.0f, 0.0f,   false, false},
-   {"Kick Beater",    "kickBeater",    "", 0.0f, 1.0f, 0.0f,   false, false},
+   {"Sympathy",       "sympathy",      "", 0.0f, 1.0f, 0.6f,   false, false},
+   {"Snare Shell",    "snareShell",    "", 0.0f, 1.0f, 0.3f,   false, false},
+   {"Kick Beater",    "kickBeater",    "", 0.0f, 1.0f, 0.25f,   false, false},
    {"Kick Tune",      "kickTune",      "", 0.0f, 1.0f, 0.5f,   false, false},
    {"Kick Reso",      "kickReso",      "", 0.0f, 1.0f, 0.5f,   false, false},
-   {"Snare Reso",     "snareReso",     "", 0.0f, 1.0f, 0.5f,   false, false},
-   {"Head Type",      "headType",      "", 0.0f, 1.0f, 0.5f,   false, false},
+   {"Snare Reso",     "snareReso",     "", 0.0f, 1.0f, 0.42f,   false, false},
+   {"Head Type",      "headType",      "", 0.0f, 1.0f, 0.35f,   false, false},
 };
 
 // Polyphony choices for kParamVoices; the oldest voice is stolen beyond the count. 16 (the default)

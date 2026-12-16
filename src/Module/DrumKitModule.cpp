@@ -162,7 +162,7 @@ static inline uint32_t chokeGroupForDrum(DrumVoiceType drum) {
 
 // ---- Kick synthesis ----
 
-static constexpr double kOutScale      = 0.9;     // leave a little headroom
+static constexpr double kOutScale      = 0.85;    // leave a little headroom (the coupling and shells add a little)
 // Per-hit variation (set by ear: a steady player, not a sloppy one): +-2% of the stroke's force and
 // +-0.03 of the head's radius between strokes.
 static constexpr float  kHitVelJitter  = 0.02f;

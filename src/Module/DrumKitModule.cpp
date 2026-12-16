@@ -23,6 +23,10 @@
 #include "SnareWires.hpp"
 
 #include <algorithm>
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define DRUMKIT_FTZ 1
+#endif
 #include <cmath>
 #include <cstdint>
 
@@ -629,6 +633,7 @@ static void setupShellRing(DrumKitState* st, double radiusInch, double metal) {
 
 // Set by ear (see coupleHeads): the snare-side head is thinner than the batter and conventionally
 // tuned well above it; a shallow shell makes the air spring stiff.
+static constexpr double kSnareSideRing = 0.8;   // snare-side head's T60 against the batter's
 static constexpr double kSnareResonantRatio = 1.5;    // wr / wb, Snare Reso's centre
 // Snare Reso: the bottom (snare-side) head's tuning against the batter. Drummers keep it well above
 // the batter (a thin head, tight, so the wires respond); lower and the pair closes up: a fatter,
@@ -657,7 +662,7 @@ static inline double snareWireDamping(double tension) { return 0.3 + 0.9 * tensi
 static constexpr double kSnareRimshotRho  = 0.92;
 static constexpr double kSnarePitchDrop   = 0.04;   // tension modulation at a full-velocity hit
 static constexpr double kSnarePitchTau    = 0.025;
-static constexpr double kSnareBodyLevel   = 0.46;
+static constexpr double kSnareBodyLevel   = 0.44;
 static constexpr double kSnareWireLevel   = 0.64;   // at Wires = 1
 static constexpr double kStickTickTau     = 0.0004; // s
 static constexpr double kStickTickLevel   = 0.10;
@@ -724,6 +729,9 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     st->wireBank.setMaterial(st->wireMaterial);
     st->wireBank.setModeCount(2);
     st->wires.setTension(tension);
+    // the snare-side head's higher modes, which the wires sit on and slap (a thin head: rings a
+    // little shorter than the batter, set by ear)
+    st->wires.setHead(f0 * resoRatio, t60 * kSnareSideRing, (double)tilt);
 
     // Upper modes of the batter, above the table (see Residual): the head's dense crack.
     BiquadBP residBP[DrumKitState::kResidualBands];
@@ -1671,6 +1679,12 @@ static void tuneReceivers(DrumKitShared* ks, Module* module) {
         setReceiver(ks->rx[4], sr, spec.f0, pair, t60);
     }
     ks->wires.setTension(module->getParamValue(DrumKitParamItemSnareTension));
+    {
+        const HeadType hd = headType(module);
+        const double f0 = mapExp(module->getParamValue(DrumKitParamItemSnareTune), 150.0, 300.0) * hd.fMul;
+        const double t  = mapExp(module->getParamValue(DrumKitParamItemSnareRing), 0.12, 1.5) * hd.t60Mul;
+        ks->wires.setHead(f0 * snareResoRatio(module), t * kSnareSideRing, kSnareDampTilt + hd.tiltAdd);
+    }
 }
 
 // Run the resting drums for this block and add their sound to out (the first voice to run in a
@@ -1841,7 +1855,25 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
 
 // ---- Process ----
 
+static const KPBuffPair* processDrumKit(uint32_t count, Module* module);
+
+// Every drum here is decaying resonators, which pass through denormal floats on their way to
+// silence (the CPU handles those ~100x slower): flush them to zero while the kit runs, restoring
+// the caller's mode after.
 const KPBuffPair* ProcessDrumKitModule(uint64_t /*processCallID*/, uint32_t count, Module* module)
+{
+#ifdef DRUMKIT_FTZ
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr | 0x8040);   // FTZ | DAZ
+    const KPBuffPair* out = processDrumKit(count, module);
+    _mm_setcsr(csr);
+    return out;
+#else
+    return processDrumKit(count, module);
+#endif
+}
+
+static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
 {
     auto* st = static_cast<DrumKitState*>(module->state);
     if (!st) { return KPBuffPairHelper::zeroes(); }

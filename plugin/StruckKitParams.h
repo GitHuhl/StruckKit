@@ -77,7 +77,7 @@ static constexpr ParamSpec kParams[kParamCount] = {
    {"Crash Stroke",   "crashStroke",   "", 0.0f, 1.0f, 0.20f,  false, false},
    // Snare
    {"Snare Tune",     "snareTune",     "", 0.0f, 1.0f, 0.45f,  false, false},
-   {"Snare Ring",     "snareRing",     "", 0.0f, 1.0f, 0.40f,  false, false},
+   {"Snare Ring",     "snareRing",     "", 0.0f, 1.0f, 0.55f,  false, false},
    {"Snare Position", "snarePosition", "", 0.0f, 1.0f, 0.35f,  false, false},
    {"Snare Tension",  "snareTension",  "", 0.0f, 1.0f, 0.50f,  false, false},
    {"Snare Wires",    "snareWires",    "", 0.0f, 1.0f, 0.60f,  false, false},

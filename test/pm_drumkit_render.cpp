@@ -443,6 +443,24 @@ int main(int argc, char** argv) {
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
 
+      // Kit balance: one stroke of each kit piece at two velocities, 3 s apart, in the order
+      // kick, snare, rimshot, floor / mid / high tom, closed / half / open hat, crash 1, crash 2;
+      // then (GM map) ride and ride bell. For loudness measurement (see test/kit_balance.py).
+      {
+         const uint8_t pieces[] = { 60, 64, 65, 67, 69, 71, 70, 68, 66, 61, 63 };
+         for (uint16_t vel : { (uint16_t)0xC000, (uint16_t)0x6000 }) {
+            std::vector<Hit> b;
+            double tb = 0.1;
+            for (uint8_t n : pieces) { b.push_back({ tb, n, vel }); tb += 3.0; }
+            Stereo all = render(b, tb, {});
+            std::vector<Hit> r = { { 0.1, 51, vel }, { 3.1, 53, vel } };
+            const Stereo w = render(r, 6.1, { { DrumKitParamItemKeyMap, 1.0f } });
+            all.L.insert(all.L.end(), w.L.begin(), w.L.end());
+            all.R.insert(all.R.end(), w.R.begin(), w.R.end());
+            writeWav(outDir + (vel == 0xC000 ? "/kit_balance_f.wav" : "/kit_balance_mp.wav"), all);
+         }
+      }
+
       // Hi-hat pedal (CC 4). Pedal moves are sent as a real pedal's stream, a CC every 10 ms.
       {
          auto pedalMove = [](std::vector<Hit>& h, double t0, double dur, double from, double to) {

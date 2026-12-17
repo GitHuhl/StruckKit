@@ -50,6 +50,7 @@ static constexpr PresetKey kPresetKeys[kParamCount] = {
    /*SnareReso*/     {"Snare",  "reso"},
    /*HeadType*/      {"Master", "headType"},
    /*RimKey*/        {"Snare",  "rimKey"},
+   /*KickMic*/       {"Kick",   "mic"},
 };
 
 } // namespace struckkit

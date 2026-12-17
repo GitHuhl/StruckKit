@@ -291,6 +291,7 @@ static const ModuleParamConstants drumKitConstants[] = {
    {"snareReso",     DrumKitParamItemSnareReso,     0, 0, nullptr, 0.0f, 1.0f, 0.42f, 0},
    {"headType",      DrumKitParamItemHeadType,      0, 0, nullptr, 0.0f, 1.0f, 0.35f, 0},
    {"rimKey",        DrumKitParamItemRimKey,        0, 0, nullptr, 0.0f, 2.0f, 0.0f,  0},   // rimshot / cross-stick / rim click
+   {"kickMic",       DrumKitParamItemKickMic,       0, 0, nullptr, 0.0f, 1.0f, 0.5f,  0},
 };
 const ModuleParamConstantsGroup drumKitConstantsGroup = {
    const_cast<char*>("drumKit"), sizeof(drumKitConstants) / sizeof(drumKitConstants[0]), drumKitConstants};

@@ -21,6 +21,7 @@
 #include "ShellCymbal.hpp"
 #include "ModalBank.hpp"
 #include "SnareWires.hpp"
+#include "HatAir.hpp"
 
 #include <algorithm>
 #if defined(__SSE__) || defined(_M_X64)
@@ -299,6 +300,7 @@ struct DrumKitState {
     // Crashes and the open hat: the shallow-shell model (ShellCymbal.hpp). The ride and the
     // closed / half-open hats stay on Cymbal until the shell's hi-hat contact is ready.
     ShellCymbal   shell;
+    HatAir        hatAir;   // the air between the hi-hat cymbals (pedal mode)
 };
 
 static inline void resetVoiceDSP(DrumKitState* st) {
@@ -1548,6 +1550,7 @@ static inline double hatGapForPedal(double p) {
 // harder the foot, the shorter the ring, down to the closed key's (~0.1 s) at full press. A light
 // foot just past touching leaves the loose, sloshy closed sound (set by ear).
 static constexpr double kPedalClampT60 = 0.10;
+static constexpr float  kHatAirLevel   = 2.0e-5f; // the escaping air's dQ/dt -> output, against the cymbals' (set by ear)
 static constexpr double kPedalClamped  = 0.88;   // beyond this the rims cannot part: contacts skipped
 static inline double hatClampT60(double p) {
     if (p <= kPedalMeet) return 0.0;
@@ -1621,6 +1624,7 @@ static void strikeCymbal(DrumKitState* st, Module* module) {
         if (isHiHat(st->drum) && hatPedalLive(module)) {
             if (st->shell.isQuiet(1.0e-6f)) {   // a fresh pair: at rest where the foot holds it
                 if (!st->footChick) st->pedal = hatPedalNow(module);
+                st->hatAir.setup(st->sampleRate, sc.diameterInch);
                 st->shell.setHatGap(hatGapForPedal(st->pedal));
                 st->shell.restOnGap();
             }   // a fresh pair: at rest where the foot holds it
@@ -1655,6 +1659,14 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
                 st->shell.setHatGap(hatGapForPedal(st->pedal));
                 st->shell.setHatClamp(hatClampT60(st->pedal), st->pedal > kPedalClamped);
                 st->shell.process(outL + b, outR + b, (int)n);
+                // the air squeezed out between the cymbals (and drawn back in), centred. Wide open
+                // and settled it does nothing: skipped.
+                if (hatGapForPedal(st->pedal) > 3.0 && st->hatAir.isQuiet()) { st->hatAir.reset(); continue; }
+                double gaps[HatAir::kPoints];
+                st->shell.rimGaps(gaps);
+                float air[kStep] = {};
+                st->hatAir.process(gaps, air, (int)n, kHatAirLevel);
+                for (uint32_t i = 0; i < n; ++i) { outL[b + i] += air[i]; outR[b + i] += air[i]; }
             }
         } else {
             st->shell.process(outL, outR, (int)count);

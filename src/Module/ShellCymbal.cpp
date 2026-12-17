@@ -519,6 +519,16 @@ void ShellCymbal::setHatClamp(double t60, bool clamped) {
     mClamped = clamped;
 }
 
+void ShellCymbal::rimGaps(double* gaps) const {
+    if (!mT || !mConfig.hat) { for (int j = 0; j < kContacts; ++j) gaps[j] = 1.0; return; }
+    const Tables& T = *mT;
+    for (int j = 0; j < kContacts; ++j) {
+        double w = 0.0;
+        for (int k = 0; k < T.mNContact; ++k) w += (double)T.mRim[j][k] * mX1[k];
+        gaps[j] = mGap[j] - w;
+    }
+}
+
 void ShellCymbal::restOnGap() {
     if (!mT || !mConfig.hat) return;
     const Tables& T = *mT;

@@ -101,6 +101,8 @@ public:
     // hold the static load; a large saving, the hat's most common state).
     void setHatClamp(double t60, bool clamped = false);
     void restOnGap();
+    // Hats: the gap between the rims at each contact point now (m; < 0 = pressed into each other).
+    void rimGaps(double* gaps) const;
 
     void process(float* outL, float* outR, int n);
 

@@ -279,6 +279,14 @@ struct DrumKitState {
     int           strikePos   = -1;         // sample within the burst; -1 = idle
     int           strikeLen   = 1;
     float         strikeScale = 0.0f;
+    // Kick: the beater's force on the head, simulated at the strike (see simulateBeater); when
+    // beaterLen > 0 it replaces the Hann burst, and its spectrum shapes the residual.
+    static constexpr int kBeaterMax = 4096;
+    float         beaterF[kBeaterMax] = {};
+    int           beaterLen   = 0;
+    double        beaterArea  = 0.0;          // sum of the burst (the drive, as the Hann's area)
+    double        beaterHfLo  = -1.0;         // residual bands the cached spectrum is for
+    double        beaterH[16] = {};           // the pulse's spectrum per residual band, DC = 1
 
     // Snare only: a second bank ringing the same strike, observed at the resonant head instead of
     // the batter (just the air-coupled pair has motion there), whose displacement drives the
@@ -359,23 +367,22 @@ static inline void contactRange(DrumVoiceType drum, double& hardSec, double& sof
 static inline void startStrike(DrumKitState* st) {
     double hardSec, softSec, force;
     contactRange(st->drum, hardSec, softSec, force);
-    if (st->drum == DrumKick || st->drum == DrumKick2) {
-        // a hard beater face: a contact about a third of felt's (set by ear)
-        const double k = 1.0 - 0.65 * (double)st->kickBeater;
-        hardSec *= k; softSec *= k;
-    }
     const double contact = softSec + (hardSec - softSec) * (double)st->velAmp;
     st->strikeLen   = std::max(1, (int)std::lround(contact * st->sampleRate));
     const double area = (st->strikeLen <= 1) ? 1.0 : 0.5 * (double)st->strikeLen;
     st->strikeScale = (float)((double)st->velAmp * force / area);
     st->strikePos   = 0;
+    st->beaterLen   = 0;   // the kick replaces the burst with its beater's (simulateBeater)
 }
 
 // Next n samples of the strike burst (zeros once it is spent).
 static inline void renderStrike(DrumKitState* st, float* ex, int n) {
     for (int i = 0; i < n; ++i) {
         float v = 0.0f;
-        if (st->strikePos >= 0) {
+        if (st->strikePos >= 0 && st->beaterLen > 0) {
+            v = st->beaterF[st->strikePos];
+            if (++st->strikePos >= st->beaterLen) { st->strikePos = -1; }
+        } else if (st->strikePos >= 0) {
             const int L = st->strikeLen;
             const float w = (L <= 1)
                 ? 1.0f
@@ -510,10 +517,27 @@ static int setupResidual(DrumKitState* st, double f0, double tableEnergy, double
     const double modeAmp2 = topAmp2 / topCount / tableEnergy * kResidualRadiation * kResidualRadiation;
 
     const double contact = (double)st->strikeLen / sr;
-    const double drive   = (double)st->strikeScale * (st->strikeLen <= 1 ? 1.0 : 0.5 * (double)st->strikeLen);
+    const bool   beater  = st->beaterLen > 0;
+    const double drive   = beater ? st->beaterArea
+                                  : (double)st->strikeScale * (st->strikeLen <= 1 ? 1.0 : 0.5 * (double)st->strikeLen);
     const int    n       = DrumKitState::kResidualBands;
     const double bwOct   = std::log2(fHi / fLo) / n;
     const double q       = std::sqrt(std::exp2(bwOct)) / (std::exp2(bwOct) - 1.0);
+    // A simulated beater: the contact spectrum is its force pulse's own (cached per strike and band plan).
+    if (beater && st->beaterHfLo != fLo) {
+        st->beaterHfLo = fLo;
+        for (int k = 0; k < n; ++k) {
+            const double fc = fLo * std::exp2(bwOct * (k + 0.5));
+            double h = 0.0;
+            for (int p = 0; p < 5; ++p) {
+                const double w = 2.0 * M_PI * fc * std::exp2(bwOct * (p - 2) / 4.0) / sr;
+                double re = 0.0, im = 0.0;
+                for (int i = 0; i < st->beaterLen; ++i) { re += st->beaterF[i] * std::cos(w * i); im -= st->beaterF[i] * std::sin(w * i); }
+                h += std::sqrt(re * re + im * im) / st->beaterArea;
+            }
+            st->beaterH[k] = h / 5.0;
+        }
+    }
     // Uniform noise in [-1, 1) has variance 1/3; through the 0 dB-peak bandpass, about pi B / (3 sr).
     for (int k = 0; k < n; ++k) {
         const double fc  = fLo * std::exp2(bwOct * (k + 0.5));
@@ -523,7 +547,8 @@ static int setupResidual(DrumKitState* st, double f0, double tableEnergy, double
         const double var = modeAmp2 * dN * 0.5;
         // The contact spectrum, averaged across the band (it has nulls a single point could hit).
         double h = 0.0;
-        for (int p = 0; p < 5; ++p) h += hannContactGain(fc * std::exp2(bwOct * (p - 2) / 4.0), contact);
+        if (beater) h = 5.0 * st->beaterH[k];
+        else for (int p = 0; p < 5; ++p) h += hannContactGain(fc * std::exp2(bwOct * (p - 2) / 4.0), contact);
         bp[k]   = makeBandpass(fc, q, sr);
         gain[k] = std::sqrt(var / (M_PI * bw / (3.0 * sr))) * (h / 5.0) * drive;
         // The table's tilt law up to its top, steeper beyond it.
@@ -1066,10 +1091,147 @@ static constexpr double kKickHigherMonopole = 1.0;   // no boost: the (0,2), (0,
 static constexpr double kKickAxisymDamp   = 0.85;
 static constexpr float  kKickDampTilt     = 1.1f;   // the pillow eats the highs
 static constexpr double kKickStrikeRho    = 0.12;   // the beater hits near the centre
-static constexpr double kKickBodyLevel    = 0.56;
-static constexpr double kKickSlapHz       = 2600.0;
-static constexpr double kKickSlapTau      = 0.0009;
-static constexpr double kKickSlapLevel    = 0.45;
+static constexpr double kKickBodyLevel    = 0.85;   // the beater's long push leaves more headroom than the old burst
+
+// ---- Kick beater ----
+//
+// The beater is simulated against the head at each stroke, and the force it puts on the head (not a
+// fixed-shape burst) is what drives the drum. A mass (the beater with its share of the pedal, ~0.08
+// kg) arrives at the stroke's speed and presses into the head through its face, a nonlinear spring
+// with losses:
+//
+//     F = K d^p (1 + lambda d')          d = the face's compression (beater minus head, > 0)
+//
+//   felt          soft and lossy, and it stiffens as it is crushed (p ~ 2.5, as piano-hammer felt):
+//                 a long contact that shortens with force, so a hard stroke grows its own slap;
+//   hard plastic  a solid face, Hertz contact (p = 1.5), far stiffer: a short, bright click.
+//
+// The head gives way under it: its m = 0 modes at the beater's radius, the (0,1) as the pair it forms
+// with the front head (see coupleHeads), each with its modal mass (sigma pi a^2 J1(j0n)^2) and
+// frequency from the same knobs as the sound. That is what makes the contact longer on a slack,
+// heavy head and shorter on a tight one, and why the beater leaves at all.
+//
+// The whole contact (a few ms) is integrated at the strike, 4x oversampled; the force becomes the
+// burst. Its area is the impulse the beater delivered, so the drum's low end follows momentum, and
+// its spectrum sets the head's upper modes (the residual): the slap comes out of the contact rather
+// than a noise burst.
+//
+// PROVENANCE: the equations are standard (Stulov / Hunt-Crossley hammer contact on a modal
+// membrane). The masses, speeds, face stiffnesses and losses are estimates, marked.
+
+static constexpr double kBeaterMass     = 0.08;    // kg at the face: head, shaft and pedal referred to it (estimate)
+static constexpr double kBeaterSpeedMax = 4.5;     // m/s at velocity 1 (estimate)
+static constexpr double kHeadSigma      = 0.30;    // kg/m^2, a coated single-ply film (Head Type scales it)
+static constexpr double kHeadEh         = 1.1e6;   // N/m: Mylar, E 4.5 GPa x 0.25 mm (scales with the film)
+static constexpr double kBeaterHeadTopHz = 1500.0;  // head modes simulated under the beater
+// faces (estimates: felt in piano-hammer felt's range, hard plastic as Hertz on a ~2 cm face). The
+// head's stretching, not the face, sets most of the contact: ~10 ms at full strength to ~15 ms
+// soft, in line with measured stick-on-head contacts of 5-10 ms for a lighter striker.
+static constexpr double kFeltK = 2.0e9, kFeltP = 2.5, kFeltLambda = 0.6;      // N/m^p, s/m
+static constexpr double kHardK = 6.0e8, kHardP = 1.5, kHardLambda = 0.15;
+static constexpr double kBeaterRefImpulse = kBeaterMass * kBeaterSpeedMax * 1.6;   // full felt stroke ~ area 1
+
+static void simulateBeater(DrumKitState* st, Module* module) {
+    const double sr = st->sampleRate;
+    const KickSpec spec = kickTuned(module, st->drum);
+    const HeadType head = headType(module);
+    const double a = (st->drum == DrumKick2 ? 10.0 : 11.0) * 0.0254;
+    const double sigma = kHeadSigma / (head.fMul * head.fMul);   // fMul = 1/sqrt(mass / coated)
+    const double headMass = sigma * M_PI * a * a;
+    Membrane::CoupledMode pair[2];
+    Membrane::coupleHeads(spec.reso, kKickResonantMass, spec.airSpring, pair);
+
+    // the head at the beater: m = 0 modes, the (0,1) split into the air-coupled pair
+    // up to kBeaterHeadTopHz: the contact is several ms long, so the head above that only
+    // shaves the start (checked: 6 kHz changes the result by < 1 dB anywhere)
+    struct HM { double w, m, phi, g; };   // g: the mode's slope energy, int |grad phi|^2 / (pi a^2)
+    static constexpr int kHM = 128;
+    HM hm[kHM + 1];
+    double kJ0[kHM];
+    int nModes = 0;
+    for (int n = 0; n < kHM; ++n) {
+        // zeros of J0: McMahon's expansion, then two Newton steps (J0' = -J1)
+        double j = (n + 0.75) * M_PI;
+        j += 1.0 / (8.0 * j) - 31.0 / (384.0 * j * j * j);
+        if (n == 0) j = 2.404825557695773;
+        for (int it = 0; it < 2; ++it) j += std::cyl_bessel_j(0.0, j) / std::cyl_bessel_j(1.0, j);
+        kJ0[n] = j;
+        if (spec.f0 * j / 2.404825557695773 > kBeaterHeadTopHz) break;
+        ++nModes;
+    }
+    int nm = 0;
+    for (int n = 0; n < nModes; ++n) {
+        const double J1 = std::cyl_bessel_j(1.0, kJ0[n]);
+        const double J1sq = J1 * J1;
+        const double M = headMass * J1sq;
+        const double phi = std::cyl_bessel_j(0.0, kJ0[n] * kKickStrikeRho);
+        if (n == 0) {
+            for (int i = 0; i < 2; ++i) {
+                const double b2 = std::max(1e-3, pair[i].b * pair[i].b);   // the batter's share of the pair mode
+                hm[nm++] = { 2.0 * M_PI * spec.f0 * pair[i].ratio, M / b2, phi, kJ0[0] * kJ0[0] * J1sq / (a * a) };
+            }
+        } else {
+            hm[nm++] = { 2.0 * M_PI * spec.f0 * kJ0[n] / kJ0[0], M, phi, kJ0[n] * kJ0[n] * J1sq / (a * a) };
+        }
+    }
+
+    // the face, felt -> hard plastic
+    const double hard = (double)st->kickBeater;
+    const double K   = std::exp(std::log(kFeltK) + (std::log(kHardK) - std::log(kFeltK)) * hard);
+    const double P   = kFeltP + (kHardP - kFeltP) * hard;
+    const double lam = kFeltLambda + (kHardLambda - kFeltLambda) * hard;
+
+    // Stretching: a hard stroke pushes a kick head centimetres, and the film's tension rises with
+    // its mean squared slope (Berger): T = T0 (1 + s), s = E h / (2 T0 (1 - nu)) <|grad w|^2>. All
+    // its modes stiffen together, which, far more than the felt, is what throws the beater back.
+    const double T0 = sigma * std::pow(2.0 * M_PI * spec.f0 * a / kJ0[0], 2.0);
+    const double Eh = kHeadEh * sigma / kHeadSigma;
+    const double stretch = Eh / (2.0 * T0 * (1.0 - 0.38));
+    const int    os = 4;
+    const double dt = 1.0 / (sr * os);
+    double y = 0.0, v = kBeaterSpeedMax * (double)st->velAmp;   // beater position / speed, towards the head
+    double x[kHM + 1] = {}, xv[kHM + 1] = {};
+    double acc = 0.0, area = 0.0, prevD = 0.0;
+    int out = 0, sub = 0;
+    bool touched = false;
+    while (out < DrumKitState::kBeaterMax) {
+        double w = 0.0;
+        for (int k = 0; k < nm; ++k) w += hm[k].phi * x[k];
+        const double d = y - w;
+        double F = 0.0;
+        if (d > 0.0) {
+            const double dd = (d - prevD) / dt;
+            F = std::max(0.0, K * std::pow(d, P) * (1.0 + lam * dd));
+            touched = true;
+        }
+        prevD = std::max(0.0, d);
+        // semi-implicit Euler: the beater, then the head modes
+        v -= F / kBeaterMass * dt;
+        y += v * dt;
+        double grad = 0.0;
+        for (int k = 0; k < nm; ++k) grad += hm[k].g * x[k] * x[k];
+        const double tens = 1.0 + stretch * grad;
+        for (int k = 0; k < nm; ++k) {
+            xv[k] += (F * hm[k].phi / hm[k].m - hm[k].w * hm[k].w * tens * x[k]) * dt;
+            x[k]  += xv[k] * dt;
+        }
+        acc += F;
+        if (++sub == os) {
+            st->beaterF[out++] = (float)(acc / os);
+            area += acc / os;
+            acc = 0.0; sub = 0;
+            if (touched && d <= 0.0 && v < 0.0) break;   // the beater has left the head
+        }
+    }
+    // to the burst's units: the impulse against a full felt stroke's, as the Hann burst's area was
+    const double J = area / sr;   // N s
+    const double scale = (area > 0.0) ? (J / kBeaterRefImpulse) / area : 0.0;
+    for (int i = 0; i < out; ++i) st->beaterF[i] = (float)(st->beaterF[i] * scale);
+    st->beaterLen  = std::max(1, out);
+    st->beaterArea = area * scale;
+    st->beaterHfLo = -1.0;
+    st->strikeLen  = st->beaterLen;
+}
 
 static void renderKick(DrumKitState* st, Module* module, float level, float* outL, float* outR, uint32_t count) {
     const double   sr   = st->sampleRate;
@@ -1094,12 +1256,6 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
     const double bend    = spec.bend * (double)st->velAmp * (double)st->velAmp;
 
     const float    bodyGain = (float)(kKickBodyLevel * kOutScale) * level * kModalPanComp;
-    // Beater: felt (0) to hard plastic / wood (1). A harder face slaps brighter and louder; its
-    // shorter contact is in contactRange. Felt stiffens as it is crushed: the slap grows faster
-    // than the stroke.
-    const double   beater   = (double)st->kickBeater;
-    const BiquadBP slapBP   = makeBandpass(kKickSlapHz * (1.0 + 0.8 * beater), 0.8 + 0.6 * beater, sr);
-    const double   slapAmp  = kKickSlapLevel * (1.0 + 1.2 * beater) * (double)st->velAmp * (double)st->velAmp;
     setupShellRing(st, st->drum == DrumKick2 ? 10.0 : 11.0, 0.0);   // 20" / 22" maple
     const float    shellGain = (float)(kShellLevel * kKickBodyLevel * kOutScale) * level;
 
@@ -1122,13 +1278,8 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
 
         for (int i = 0; i < n; ++i) {
             t = (double)st->agePos / sr;
-            double slap = 0.0;
-            if (t < 8.0 * kKickSlapTau) {
-                slap = biquadTick(slapBP, lcgBipolar(st->rng), st->nz1, st->nz2)
-                     * std::exp(-t / kKickSlapTau) * slapAmp;
-            }
-            const float hit = (float)(slap * level * kOutScale
-                                      + renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
+            // the slap is the beater's own contact, through the head's upper modes (simulateBeater)
+            const float hit = (float)(renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
             const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i])) * shellGain;
             outL[base + i] = bL[i] * bodyGain + hit + shell;
             outR[base + i] = bR[i] * bodyGain + hit + shell;
@@ -2142,6 +2293,7 @@ static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
             st->bankDrum = st->drum;
         }
         startStrike(st);
+        if (st->drum == DrumKick || st->drum == DrumKick2) simulateBeater(st, module);
         if (isCymbal(st->drum)) strikeCymbal(st, module);
     }
 

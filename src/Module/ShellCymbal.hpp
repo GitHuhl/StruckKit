@@ -185,6 +185,7 @@ private:
     // stroke
     int    mStrikePos = -1, mStrikeLen = 1;
     double mStrikeForce = 0.0;            // peak of the Hann force pulse (N)
+    static constexpr int kStrikeMax = 4096;
     double mLastStrain = 0.0;
     float  mNextL = 0.0f, mNextP = 0.0f;  // stretch sums of the latest x, for the next sample
     float  mLastPeak = 0.0f;              // largest |output| of the last process() call

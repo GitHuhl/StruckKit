@@ -3,6 +3,8 @@
 //
 
 #include "ShellCymbal.hpp"
+#include "StickContact.hpp"
+#include "Radiation.hpp"
 #include "PlateModes.hpp"
 
 #include <algorithm>
@@ -35,10 +37,20 @@ constexpr double kInPlaneFactor = 0.3;    // free edge: real mid-surface strain 
 // A crash stroke is the stick's shoulder with the arm behind it, not a light tip tap: an effective
 // mass of ~80 g at up to ~10 m/s (estimates). At that, an 18" rim swings several thicknesses and
 // the stretching matters; a soft stroke stays nearly linear.
-constexpr double kRestitution   = 0.5;
+// The stick's tip on bronze (StickContact): Hertz, K = 4/3 E* sqrt(R), hickory (E ~12 GPa) on bronze,
+// tip radius ~6 mm; a little loss (estimates). Modes above kStickTopHz barely take momentum in a
+// contact this long, and are left out of it.
+constexpr StickContact::Tip kStickTip = { 1.2e9, 1.5, 0.2 };
+constexpr double kStickTopHz = 6000.0;
 constexpr double kSplit         = 0.004;  // +- imperfection splitting of m > 0 pairs, as Cymbal
 constexpr double kMicAngle      = 0.35;   // rad, as Cymbal
-constexpr double kOutputGain    = 0.012;  // m/s of modal velocity -> output units
+// Output: pressure at 1 m (Pa), averaged over the sphere round the cymbal. A mode of modal velocity v
+// (shapes with integral phi^2 = 1 on the unit disc, so the surface's mean-square velocity is v^2 / pi)
+// radiates from both faces W = rho c sigma 2 pi a^2 v^2 / pi; at r, |p|^2 = rho c W / (4 pi r^2), so
+// |p| = rho c a sqrt(sigma) v / (sqrt(2 pi) r), with sqrt(sigma) the radiation corner `rad` below.
+// An m > 0 mode's pattern round the rim (cos m theta at the mic angle) has mean square 1/2: x sqrt 2.
+constexpr double kListenR       = 1.0;    // m
+constexpr double kPressurePerVel = 1.2 * kSpeedOfSound / (2.5066282746 * kListenR);   // rho c / (sqrt(2 pi) r), x a
 
 // Hi-hat contact: Hertz, F = K pen^1.5 (1 + lambda dpen/dt), K = (4/3) E* sqrt(R) for bronze on
 // bronze (E* = E / (2 (1 - nu^2))) with R the rounding of the rims where they meet (estimate), and
@@ -274,7 +286,14 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
             }
             const double ak  = isBottom ? 0.0 : 2.0 / (M_PI * Rc) * mean;
             const double bk  = isBottom ? 0.0 : x.lam * x.lam / (2.0 * M_PI * aX * aX);
-            const double rad = (x.f / fRadX) / std::sqrt(1.0 + (x.f / fRadX) * (x.f / fRadX));
+            // sqrt(sigma): the plate's size against the wavelength (low ka), and below coincidence only
+            // its rim radiates (Radiation.hpp; the bending wave's speed sqrt(w kB h) against c's)
+            const double kAc = 2.0 * M_PI * x.f / kSpeedOfSound;
+            const double alpha = std::sqrt(2.0 * M_PI * x.f * kBendingSpeed * hX) / kSpeedOfSound;
+            const double xr = (x.f / fRadX) * (x.f / fRadX);
+            const double rad = std::sqrt(Radiation::combine(xr / (1.0 + xr),
+                                                            Radiation::cap(Radiation::edge(alpha, kAc, 2.0 * M_PI * aX, M_PI * aX * aX),
+                                                                           kAc * aX)));
             double t60 = std::max(0.02, std::min(t60Cap, 2.2 / (c.lossFactor * x.f)));
             const double phiR  = (c.hat) ? shapeAt(x.table, x.m, x.lam, 0.999) : 0.0;
             const double dPhiR = (c.hat) ? (phiR - shapeAt(x.table, x.m, x.lam, 0.989)) / 0.010 : 0.0;
@@ -308,7 +327,7 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
                 Ak.push_back((float)ak);            // m = 0 only, so no angular factor
                 Bk.push_back((float)bk);
                 // Output: velocity (x[n] - x[n-1]) / dt; fold 1/dt into the gain.
-                const double g = kOutputGain * radGain * rad / dt;
+                const double g = kPressurePerVel * aX * (x.m == 0 ? 1.0 : 1.41421356) * radGain * rad / dt;
                 OL.push_back((float)(g * ang(+kMicAngle)));
                 OR.push_back((float)(g * ang(-kMicAngle)));
                 // cos(m(th - psi)) = cos(m th) cos(m psi) + sin(m th) sin(m psi);
@@ -476,7 +495,44 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
 
 void ShellCymbal::strike(float velocity, double contactSec) {
     velocity = std::max(0.0f, std::min(1.0f, velocity));
-    const double J = mConfig.tipMass * mConfig.maxStickSpeed * (double)velocity * (1.0 + kRestitution);   // N s
+    // The impulse is the stick's contact with the plate's modes, simulated (StickContact): an
+    // edge, light where the stick lands, takes far less than the m v (1 + e) a wall would.
+    double J = 0.0;
+    if (mT && velocity > 0.0f) {
+        const Tables& T = *mT;
+        const double dt = 1.0 / mSampleRate;
+        StickContact::Mode md[StickContact::kMaxModes];
+        double mdOut[StickContact::kMaxModes];
+        int n = 0;
+        for (int k = 0; k < T.mNTop && n < StickContact::kMaxModes; ++k) {
+            if (T.mStrike[k] == 0.0f || T.mC[k] <= 0.0f) continue;
+            const double r = std::sqrt(std::max(1e-12, -(double)T.mA2[k]));
+            const double wdt = std::acos(std::max(-1.0, std::min(1.0, (double)T.mA1[k] / (2.0 * r))));
+            const double w = wdt / dt;
+            if (w > 2.0 * M_PI * kStickTopHz) continue;
+            // output per unit modal velocity (mean of the two mics) squared, times the decay time
+            const double o = 0.5 * ((double)T.mOutL[k] * T.mOutL[k] + (double)T.mOutR[k] * T.mOutR[k]) * dt * dt;
+            mdOut[n] = o * dt / std::max(1e-12, -std::log(r));
+            md[n++] = { w, dt * std::sin(wdt) / ((double)T.mC[k] * w), (double)T.mStrike[k] };   // C = dt sin(w dt) / (M w)
+        }
+        static thread_local float force[kStrikeMax];
+        int len = 0;
+        StickContact::impulse(mConfig.tipMass, mConfig.maxStickSpeed * (double)velocity, kStickTip, md, n, mSampleRate,
+                              force, kStrikeMax, &len);
+        // The stroke keeps its voiced shape (a Hann of contactSec); its size is set so the modes get
+        // the energy the simulated contact gives them: sum_k g_k^2 T_k |X(f_k)|^2 matched between the
+        // two (g_k: mode k's output per unit impulse, T_k its decay time).
+        double eSim = 0.0, eHann = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double x = md[i].w / (2.0 * M_PI) * contactSec;
+            const double h = (x < 1e-6) ? 1.0 : (std::fabs(x - 1.0) < 1e-6) ? 0.5
+                           : std::fabs(std::sin(M_PI * x) / (M_PI * x * (1.0 - x * x)));
+            const double g2 = md[i].phi * md[i].phi / (md[i].M * md[i].M) * mdOut[i];
+            eSim  += g2 * StickContact::power(force, len, md[i].w * dt);
+            eHann += g2 * h * h;
+        }
+        J = (eHann > 0.0) ? std::sqrt(eSim / eHann) : 0.0;
+    }
     mStrikeLen = std::max(1, (int)std::lround(contactSec * mSampleRate));
     // Hann pulse of length L samples has mean 1/2: peak force so that sum F dt = J.
     const double area = (mStrikeLen <= 1) ? 1.0 : 0.5 * (double)mStrikeLen;

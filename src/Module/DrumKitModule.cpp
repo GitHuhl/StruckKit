@@ -2309,6 +2309,36 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
     }
 }
 
+// ---- Kit balance ----
+//
+// Each drum's level above comes from its own physics and was set by ear one piece at a time, which
+// left the kit out of proportion (the cymbals ~8 LU over the snare, the kick buried). These trims
+// put the pieces where a kit sits from the drummer's seat / the overheads, as loudness relative to
+// the snare at the same playing strength (max momentary loudness, BS.1770: test/kit_balance.py
+// measures it). The targets are a judgement, stated here to be moved; each trim is target minus
+// what the untrimmed kit measured at velocity 0.75. Applied after the coupling bus (which models
+// the drums' physical sound, not the mix) and before the voice output. Percussion is untrimmed.
+static inline double kitTrimDb(DrumVoiceType d) {
+    switch (d) {
+        case DrumKick:       return  -0.9;   // target  -1.0, measured  -0.1
+        case DrumKick2:      return  -0.9;   // target  -1.0, measured  -0.1
+        case DrumSnare:      return  +0.0;   // target  +0.0, measured  +0.0
+        case DrumSnare2:     return  -0.4;   // target  +3.0, measured  +3.4
+        case DrumTomLow:     return  -4.3;   // target  -1.0, measured  +3.3
+        case DrumTomMid:     return  -1.9;   // target  -1.0, measured  +0.9
+        case DrumTomHigh:    return  -0.9;   // target  -1.5, measured  -0.6
+        case DrumHatClosed:  return  -1.8;   // target  -9.0, measured  -7.2
+        case DrumHatHalf:    return  -6.6;   // target  -6.0, measured  +0.6
+        case DrumHatOpen:    return  -6.6;   // target  -4.0, measured  +2.6
+        case DrumCrash1:     return  -8.5;   // target  -1.0, measured  +7.5
+        case DrumCrash2:     return  -6.7;   // target  -2.0, measured  +4.7
+        case DrumRide:       return -10.0;   // target  -6.0, measured  +4.0
+        case DrumRideBell:   return  -7.3;   // target  -4.0, measured  +3.3
+        case DrumSnareCross: case DrumSnareRimClick: return 0.0;   // quiet by their physics
+        default:             return 0.0;
+    }
+}
+
 // ---- Process ----
 
 static const KPBuffPair* processDrumKit(uint32_t count, Module* module);
@@ -2405,6 +2435,16 @@ static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
     if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
         if (st->playing || st->drum != DrumNone)
             ks->addSource(coupleSourceOf(st->drum), outL, outR, count, level > 0.0f ? 1.0f / level : 0.0f);
+    }
+    if (st->playing) {
+        // with the pedal every hat key is the one pair (the half-open key's physics): one trim, so
+        // open and closed differ only as the physics makes them
+        const DrumVoiceType bal = (isHiHat(st->drum) && hatPedalLive(module)) ? DrumHatHalf : st->drum;
+        const float trim = (float)std::pow(10.0, kitTrimDb(bal) / 20.0);
+        if (trim != 1.0f)
+            for (uint32_t i = 0; i < count; ++i) { outL[i] *= trim; outR[i] *= trim; }
+    }
+    if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
         if (ks->renderedBlock != ks->block) {
             ks->renderedBlock = ks->block;
             renderCoupling(ks, module, level, outL, outR, count);

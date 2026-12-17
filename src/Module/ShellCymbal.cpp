@@ -50,6 +50,7 @@ constexpr double kSlipEps     = 1.0e-3;  // m/s
 // Felt clutch (estimates): dashpots on the centre's up-down motion and on its tilt.
 constexpr double kClutchTrans = 30.0;    // N s / m
 constexpr double kClutchTilt  = 0.02;    // N m s / rad
+constexpr double kHatStrikeAngle = 0.6;  // rad from the first rocking axis (set by ear)
 constexpr double kHuntCrossley = 2.0;    // s/m
 // Closed hat line contact: normal micro-impact loss per unit line load (s/m, set by ear).
 constexpr double kLineNormalLoss = 0.5;
@@ -345,7 +346,10 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
             A1.push_back((float)(2.0 * r * std::cos(w * dt)));
             A2.push_back((float)(-r * r));
             C.push_back((float)(dt * std::sin(w * dt) / (massX * w)));
-            St.push_back((float)shape(rS, 0.0));
+            // The stick lands off both rocking axes (kHatStrikeAngle): it tips the cymbal about
+            // both, and the slightly different axis stiffnesses make the tilt precess round the
+            // rim like a spun coin, so the touching point walks round instead of slapping in place.
+            St.push_back((float)shape(rS, kHatStrikeAngle));
             Ak.push_back(0.0f); Bk.push_back(0.0f);
             OL.push_back(0.0f); OR.push_back(0.0f);
             RC.push_back((float)(g.kind == 0 ? lift : g.kind == 1 ? tilt : 0.0));

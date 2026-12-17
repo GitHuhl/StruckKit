@@ -609,6 +609,17 @@ int main(int argc, char** argv) {
          for (int i = 0; i < 4; ++i) kk.push_back({ 0.1 + 0.5 * i, 60, (uint16_t)(i % 2 ? 0x9000 : 0xFFFF) });
          writeWav(outDir + "/kick_beater_felt.wav", render(kk, 2.6, { { DrumKitParamItemKickBeater, 0.0f } }));
          writeWav(outDir + "/kick_beater_hard.wav", render(kk, 2.6, { { DrumKitParamItemKickBeater, 1.0f } }));
+         // Kick Mic: felt then hard face, heard from the room, halfway, and close at the beater
+         {
+            Stereo all;
+            for (float face : { 0.0f, 1.0f })
+               for (float mic : { 0.0f, 0.5f, 1.0f }) {
+                  const Stereo w = render(kk, 2.6, { { DrumKitParamItemKickBeater, face }, { DrumKitParamItemKickMic, mic } });
+                  all.L.insert(all.L.end(), w.L.begin(), w.L.end());
+                  all.R.insert(all.R.end(), w.R.begin(), w.R.end());
+               }
+            writeWav(outDir + "/kick_mic.wav", all);
+         }
       }
 
       // Heads and tuning study: a snare-and-toms phrase with clear single-ply, coated and coated

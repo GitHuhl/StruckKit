@@ -285,6 +285,8 @@ struct DrumKitState {
     float         beaterF[kBeaterMax] = {};
     int           beaterLen   = 0;
     double        beaterArea  = 0.0;          // sum of the burst (the drive, as the Hann's area)
+    float         beaterAir[kBeaterMax] = {}; // the air squeezed from under the face, radiated (output units)
+    float         beaterPatch[kBeaterMax] = {};   // the patch under the face, its own radiation (output units)
     double        beaterHfLo  = -1.0;         // residual bands the cached spectrum is for
     double        beaterH[16] = {};           // the pulse's spectrum per residual band, DC = 1
 
@@ -1124,6 +1126,15 @@ static constexpr double kBeaterSpeedMax = 4.5;     // m/s at velocity 1 (estimat
 static constexpr double kHeadSigma      = 0.30;    // kg/m^2, a coated single-ply film (Head Type scales it)
 static constexpr double kHeadEh         = 1.1e6;   // N/m: Mylar, E 4.5 GPa x 0.25 mm (scales with the film)
 static constexpr double kBeaterHeadTopHz = 1500.0;  // head modes simulated under the beater
+static constexpr double kBeaterFaceRadius = 0.02;  // m: the face's contact patch (estimate)
+static constexpr double kBeaterApproach   = 0.5e-3; // m: the simulation starts this far out (the air needs it)
+// The air under the face (estimates): what stays trapped when it meets the head (a flat face's
+// texture; a felt dome's hollow), and what escapes regardless (felt is porous; plastic barely).
+static constexpr double kAirFaceVolFlat = 0.05e-6, kAirFaceVolFelt = 2.0e-6;   // m^3
+static constexpr double kAirLeakFlat    = 2.0e-7,  kAirLeakFelt    = 3.0e-4;   // m^2
+// Air radiation, dQ/dt -> output: the same scale as the hi-hat's (kHatAirLevel x its gain).
+static constexpr double kAirRadiation   = 3.5e-5;
+static constexpr double kKickMicCloseGain = 20.0;   // 1 m / 5 cm: the near-field lift at Kick Mic = 1
 // faces (estimates: felt in piano-hammer felt's range, hard plastic as Hertz on a ~2 cm face). The
 // head's stretching, not the face, sets most of the contact: ~10 ms at full strength to ~15 ms
 // soft, in line with measured stick-on-head contacts of 5-10 ms for a lighter striker.
@@ -1187,17 +1198,44 @@ static void simulateBeater(DrumKitState* st, Module* module) {
     const double T0 = sigma * std::pow(2.0 * M_PI * spec.f0 * a / kJ0[0], 2.0);
     const double Eh = kHeadEh * sigma / kHeadSigma;
     const double stretch = Eh / (2.0 * T0 * (1.0 - 0.38));
-    const int    os = 4;
+    // The patch under the face: the film there and the air on it (~0.6 g), the head's response above
+    // the simulated modes, as a local mass held to them at the cutoff (the usual correction for a
+    // truncated modal series), losing its motion as waves (2 pi b sigma c). The face meets this mass
+    // first: a brief collision whose length the face sets (a hard face a few hundredths of a ms, a
+    // broadband click; felt a few tenths, a soft knock) before the long push.
+    const double b  = kBeaterFaceRadius;
+    const double mp = sigma * M_PI * b * b + 8.0 / 3.0 * 1.2 * b * b * b;
+    const double kc0 = mp * std::pow(2.0 * M_PI * kBeaterHeadTopHz, 2.0);
+    const double zc  = 2.0 * M_PI * b * std::sqrt(T0 * sigma);
+    const int    os = 8;
     const double dt = 1.0 / (sr * os);
-    double y = 0.0, v = kBeaterSpeedMax * (double)st->velAmp;   // beater position / speed, towards the head
+    double v = kBeaterSpeedMax * (double)st->velAmp;   // beater speed, towards the head
+    double y = -kBeaterApproach;                        // the face starts just short of the head
+    double z = 0.0, zv = 0.0;                           // the patch
+
+    // The air under the face. A flat face closing on the film traps a thin disc of air that has to
+    // leave through the ring between them; as the ring closes it is squeezed and escapes as a jet
+    // (the same physics as the hi-hat's air pocket, HatAir.hpp): a sharp click, and a pop of inrush
+    // as the face leaves. A felt face is domed and porous: its air mostly gets out through the felt.
+    const double faceArea = M_PI * b * b;
+    const double airVol   = kAirFaceVolFlat + (kAirFaceVolFelt - kAirFaceVolFlat) * (1.0 - hard);
+    const double airLeak  = kAirLeakFlat * std::pow(kAirLeakFelt / kAirLeakFlat, 1.0 - hard);   // m^2
+    const double slitPer  = 0.6 * 2.0 * M_PI * b;
+    double airP = 0.0, airQ = faceArea * v, airAcc = 0.0;   // in steady outflow as it arrives
+    double patchAcc = 0.0;
+    {
+        const double slit = slitPer * kBeaterApproach + airLeak;
+        const double u = airQ / slit;
+        airP = 0.5 * 1.2 * u * u;
+    }
     double x[kHM + 1] = {}, xv[kHM + 1] = {};
     double acc = 0.0, area = 0.0, prevD = 0.0;
     int out = 0, sub = 0;
     bool touched = false;
     while (out < DrumKitState::kBeaterMax) {
-        double w = 0.0;
-        for (int k = 0; k < nm; ++k) w += hm[k].phi * x[k];
-        const double d = y - w;
+        double w = 0.0, wv = 0.0;
+        for (int k = 0; k < nm; ++k) { w += hm[k].phi * x[k]; wv += hm[k].phi * xv[k]; }
+        const double d = y - z;
         double F = 0.0;
         if (d > 0.0) {
             const double dd = (d - prevD) / dt;
@@ -1205,22 +1243,46 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             touched = true;
         }
         prevD = std::max(0.0, d);
-        // semi-implicit Euler: the beater, then the head modes
-        v -= F / kBeaterMass * dt;
-        y += v * dt;
         double grad = 0.0;
         for (int k = 0; k < nm; ++k) grad += hm[k].g * x[k] * x[k];
         const double tens = 1.0 + stretch * grad;
+        const double Fc = kc0 * tens * (z - w) + zc * (zv - wv);   // patch -> the rest of the head
+        // semi-implicit Euler: the beater, the patch, then the head modes
+        v -= F / kBeaterMass * dt;
+        y += v * dt;
+        const double zacc = (F - Fc) / mp;
+        patchAcc += faceArea * zacc;   // the patch's volume acceleration
+        zv += zacc * dt;
+        z  += zv * dt;
         for (int k = 0; k < nm; ++k) {
-            xv[k] += (F * hm[k].phi / hm[k].m - hm[k].w * hm[k].w * tens * x[k]) * dt;
+            xv[k] += (Fc * hm[k].phi / hm[k].m - hm[k].w * hm[k].w * tens * x[k]) * dt;
             x[k]  += xv[k] * dt;
         }
         acc += F;
+        // the air: V = trapped volume + face area x gap; Q through the ring (Bernoulli), implicit
+        {
+            const double gap = std::max(0.0, z - y);
+            const double V   = airVol + faceArea * gap;
+            const double dV  = -(v - zv) * faceArea * (gap > 0.0 ? 1.0 : 0.0) * dt;
+            const double slit = slitPer * gap + airLeak;
+            const double Kp  = 1.42e5 / V;
+            const double bb  = airP - Kp * dV;
+            const double q   = Kp * slit * dt * std::sqrt(2.0 / 1.2);
+            const double sq  = 0.5 * (-q + std::sqrt(q * q + 4.0 * std::fabs(bb)));
+            airP = (bb >= 0.0) ? sq * sq : -sq * sq;
+            const double Q = slit * (airP >= 0.0 ? 1.0 : -1.0) * std::sqrt(2.0 * std::fabs(airP) / 1.2);
+            airAcc += (Q - airQ) / dt;
+            airQ = Q;
+        }
         if (++sub == os) {
+            st->beaterAir[out]   = (float)(airAcc / os * kAirRadiation);
+            st->beaterPatch[out] = (float)(patchAcc / os * kAirRadiation);
+            airAcc = patchAcc = 0.0;
             st->beaterF[out++] = (float)(acc / os);
             area += acc / os;
             acc = 0.0; sub = 0;
-            if (touched && d <= 0.0 && v < 0.0) break;   // the beater has left the head
+            // the beater has left the head (and a few ms more for the inrush to settle)
+            if (touched && d <= 0.0 && v < 0.0 && z - y > 0.003) break;
         }
     }
     // to the burst's units: the impulse against a full felt stroke's, as the Hann burst's area was
@@ -1264,6 +1326,12 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
     const int nr = setupResidual(st, spec.f0, bodyEnergy, spec.t60, (double)tilt, residBP, residGain, residTau);
     const double residScale = kKickBodyLevel * kOutScale * (double)level;
     const double contactSec = (double)st->strikeLen / sr;
+    // Kick Mic: the beater's own sources (the air jet, the patch under the face) are small and local,
+    // so they fall off as 1/r right down to the mic, while the head's boom comes from a 0.24 m^2
+    // surface whose sound barely grows closer than its own size. A mic at the beater (5 cm) against
+    // the room (~1 m) lifts them ~26 dB: the click of a close-miked kick. The patch's radiation is
+    // already in the head's sound at a distance, so only the near-field excess of it is added.
+    const float micGain = (float)std::pow(kKickMicCloseGain, (double)module->getParamValue(DrumKitParamItemKickMic));
 
     float ex[kModalSubBlock], bL[kModalSubBlock], bR[kModalSubBlock];
     double t = (double)st->agePos / sr;
@@ -1278,8 +1346,11 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
 
         for (int i = 0; i < n; ++i) {
             t = (double)st->agePos / sr;
-            // the slap is the beater's own contact, through the head's upper modes (simulateBeater)
-            const float hit = (float)(renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
+            // the slap is the beater's own contact, through the head's upper modes, and the air it
+            // squeezes from under its face (simulateBeater)
+            float hit = (float)(renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
+            if (st->agePos < (uint64_t)st->beaterLen)
+                hit += (st->beaterAir[st->agePos] * micGain + st->beaterPatch[st->agePos] * (micGain - 1.0f)) * level;
             const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i])) * shellGain;
             outL[base + i] = bL[i] * bodyGain + hit + shell;
             outR[base + i] = bR[i] * bodyGain + hit + shell;

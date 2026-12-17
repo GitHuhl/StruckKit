@@ -188,6 +188,7 @@ AUParameterAddress vmAddress(uint32_t paramIndex) {
         DrumKitParamItemSnareReso,
         DrumKitParamItemHeadType,
         DrumKitParamItemRimKey,
+        DrumKitParamItemKickMic,
     };
     if (paramIndex >= uint32_t(kParamCount) || paramIndex == uint32_t(kParamVoices))
         return 0;

@@ -1547,9 +1547,13 @@ static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config&
             c.hat = true;
             c.hatTiltMm  = kShellHatTiltMm;
             c.hatGapMm   = kShellHatTiltMm + 0.6 * (1.0 - sizzle);
+            // Rocking: I = m a^2 / 4 (~0.007 kg m^2 for a 14" top) on the clutch felts' angular
+            // stiffness k r^2 (felt ~1e5 N/m at ~2 cm): ~12 Hz, ~30 Hz with the nut cranked down.
+            // Lightly damped, so once tipped the cymbal keeps rocking and the rim keeps
+            // re-landing: the rapid rattle. Q and stiffness estimates; the range set by ear.
             c.hatLiftHz  = 30.0 + (12.0 - 30.0) * sizzle;
-            c.hatTiltHz  = 60.0 + (22.0 - 60.0) * sizzle;
-            c.hatClutchQ = 2.0 + (7.0 - 2.0) * sizzle;
+            c.hatTiltHz  = 30.0 + (8.0 - 30.0) * sizzle;
+            c.hatClutchQ = 6.0 + (15.0 - 6.0) * sizzle;
         }
     } else if (isRide(drum)) {
         c.tipMass = kShellTipMass;          // tip on the bow / bell

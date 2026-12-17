@@ -89,6 +89,19 @@ public:
     // hat starts at equilibrium rather than with the press itself as a click. Call after reset().
     void settle();
 
+    // Hats, live: move the rest gap between the rims (the pedal), in mm at the clutch's centre line
+    // (the tilt still varies it round the rim); < 0 = pressed together. Takes effect at the next
+    // sample, so ramp it in small steps. restOnGap() puts a cymbal at rest onto a pressed gap (call
+    // once, at the start of a voice).
+    void setHatGap(double gapMm);
+    // Hats, live: the foot clamping the rims together all the way round. Pressed bronze on bronze
+    // micro-slips and micro-impacts along the whole line as the plates bend, far more than the
+    // point contacts carry: lumped here as a loss on every mode, T60 in seconds (0 = none).
+    // clamped: pressed so hard the rims cannot part, so the point contacts are skipped (they only
+    // hold the static load; a large saving, the hat's most common state).
+    void setHatClamp(double t60, bool clamped = false);
+    void restOnGap();
+
     void process(float* outL, float* outR, int n);
 
     // Stroke over and the last process() call's output stayed below `threshold`.
@@ -142,6 +155,7 @@ private:
         double mTwoC = 0.0;               // 2 C (N/m^2 * m^2 = N.m): force scale of the stretch
         // hi-hat contact: modes [0, mNContact) take part (padded to 8; the rest are zero below)
         int    mNContact = 0;
+        int    mLiftIdx = -1;             // hats: the top's rigid lift mode (stored order)
         // per contact point, dense (fused into the vectorised update; shared, so no memory per voice)
         alignas(32) float mRim[kContacts][kMaxModes] = {};    // phi_k at each contact point on the rim (gap sign)
         alignas(32) float mSlip[kContacts][kMaxModes] = {};   // in-plane slip there per unit x_k
@@ -183,6 +197,8 @@ private:
     long   mContactOn = 0, mContactSamples = 0, mImpacts = 0;
     bool   mWasInContact = false;
     double mSumN = 0.0, mSumT = 0.0;
+    double mClampRate = 0.0;              // 1/s, see setHatClamp
+    bool   mClamped = false;
 };
 
 #endif /* ShellCymbal_hpp */

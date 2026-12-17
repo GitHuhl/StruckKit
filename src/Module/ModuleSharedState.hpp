@@ -44,6 +44,11 @@ struct ModuleSharedState {
     // group needs no per-block work). The shared LFO uses it to advance its one shared phase and,
     // in voices-active-only mode, to reset the phase when the instrument falls silent.
     virtual void beginBlock(uint32_t /*activeVoices*/, uint32_t /*frameCount*/) {}
+
+    // A MIDI control change (value 0..1), seen by VoiceManager before the voices. A module whose
+    // controller can itself make a sound (a hi-hat pedal closing) may ask for a note to be started:
+    // return true with the note and a 16-bit velocity. Default: not interested.
+    virtual bool controlChange(uint8_t /*cc*/, float /*value*/, uint8_t& /*note*/, uint16_t& /*velocity*/) { return false; }
 };
 
 // The proc a module lists in its ModuleInitSpec to define its shared object.
@@ -80,6 +85,16 @@ public:
         for (auto& entry : states) {
             entry.second->beginBlock(activeVoices, frameCount);
         }
+    }
+
+    // Forward a control change; returns true (with the note to start) if a shared object asks.
+    bool controlChange(uint8_t cc, float value, uint8_t& note, uint16_t& velocity) {
+        bool start = false;
+        for (auto& entry : states) {
+            uint8_t n = 0; uint16_t v = 0;
+            if (entry.second->controlChange(cc, value, n, v) && !start) { start = true; note = n; velocity = v; }
+        }
+        return start;
     }
 
     // Destroy all shared objects. Only safe when the modules that point at them

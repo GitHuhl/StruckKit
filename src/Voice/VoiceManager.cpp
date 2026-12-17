@@ -116,6 +116,18 @@ void VoiceManager::handleMIDIMessage(const pm::UmpMessage& message) {
                 bool newState = message.ccData >= (UINT32_MAX / 2u + 1u);
                 handleSustainPedalChange(newState);
             }
+            {
+                // Shared module state may follow a controller (the kit's hi-hat pedal), and a
+                // pedal closing with nothing ringing starts a sound of its own (a foot chick).
+                uint8_t note = 0; uint16_t vel = 0;
+                const float v = (float)((double)message.ccData / (double)UINT32_MAX);
+                if (sharedStateRegistry.controlChange(message.ccIndex, v, note, vel)) {
+                    pm::UmpMessage on = message;
+                    on.status = pm::ump::Status::NoteOn;
+                    on.note = note; on.velocity = vel; on.ccIndex = 0; on.ccData = 0;
+                    noteOn(on);
+                }
+            }
             break;
 		default:
 			break;

@@ -28,6 +28,7 @@
 #define DRUMKIT_FTZ 1
 #endif
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 
 // ---- Note -> drum mapping ----
@@ -224,6 +225,8 @@ struct DrumKitState {
     uint32_t chokeGroup   = ChokeGroupState::NoChokeGroup;
     uint64_t ownedChokeGen = 0;    // generation this voice claimed at its strike
     bool     choked        = false; // superseded by a newer hit in the group
+    bool     footChick     = false; // hats: started by the pedal closing, no stick
+    double   pedal         = 0.0;   // hats: this voice's pedal position, following the CC (see renderCymbal)
 
     // Active-voice synthesis state.
     bool     playing = false;
@@ -1519,6 +1522,44 @@ static inline bool usesShell(DrumVoiceType d) {
     return isCymbal(d);   // all of them: crashes, ride, and the hi-hat in every pedal position
 }
 
+// ---- Hi-hat pedal ----
+//
+// Once the host sends the hi-hat pedal (MIDI CC 4: 0 open, 127 closed) the hat stops being three
+// fixed positions: every hat key strikes one cymbal pair whose rest gap the pedal moves live,
+// while it rings. Open: the rims ~15 mm apart (never touching); closing, the gap shrinks in step
+// with the pedal (the half-open wash is the last millimetre or so); the last part of the travel
+// is the foot pressing the top cymbal down onto the bottom.
+// Everything in between comes from the contact model: the wash, a ringing open hat closed by the
+// foot (the rims clamp and the ring dies, no choke), and the foot chick itself (the top landing on
+// the bottom at the pedal's speed). Without CC 4 the keys keep their fixed positions.
+static constexpr double kPedalMeet    = 0.82;   // pedal travel where the rims meet (estimate)
+static constexpr double kPedalOpenMm  = 15.0;   // rim gap fully open
+static constexpr double kPedalPressMm = 0.8;    // overlap fully pressed: the foot's load (set by ear)
+static constexpr double kPedalTau     = 0.003;  // s: the pedal, rod and spring's lag behind the CC
+static constexpr double kPedalChickMm = 2.0;    // closing through this gap with no hat ringing: a foot chick
+static inline double hatGapForPedal(double p) {
+    p = std::max(0.0, std::min(1.0, p));
+    if (p >= kPedalMeet) return -kPedalPressMm * (p - kPedalMeet) / (1.0 - kPedalMeet);
+    // the rod pulls the top cymbal straight down: its travel follows the pedal's, so a fast foot
+    // lands the rims fast (the chick's loudness is the foot's speed)
+    return kPedalOpenMm * (kPedalMeet - p) / kPedalMeet;
+}
+// Pressing past the meeting point clamps the rims all round (see ShellCymbal::setHatClamp): the
+// harder the foot, the shorter the ring, down to the closed key's (~0.1 s) at full press. A light
+// foot just past touching leaves the loose, sloshy closed sound (set by ear).
+static constexpr double kPedalClampT60 = 0.10;
+static constexpr double kPedalClamped  = 0.88;   // beyond this the rims cannot part: contacts skipped
+static inline double hatClampT60(double p) {
+    if (p <= kPedalMeet) return 0.0;
+    const double press = std::min(1.0, (p - kPedalMeet) / (1.0 - kPedalMeet));
+    return kPedalClampT60 / std::max(1e-3, press * press);
+}
+// The pedal lives in the kit's shared state (DrumKitShared, below).
+static bool hatPedalLive(Module* module);
+static double hatPedalTarget(Module* module);
+static double hatPedalNow(Module* module);
+static void hatMarkLive(Module* module);
+
 // The shell model's configuration from the same knobs (and the Cymbal setup they map to).
 static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config& cc, ShellCymbal::Config& c) {
     c.diameterInch = cc.diameterInch;
@@ -1536,17 +1577,16 @@ static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config&
         // open hat's cap and let the physics close it down.
         c.maxT60 = kHatOpenMaxT60;
         const double sizzle = (double)module->getParamValue(DrumKitParamItemHatSizzle);
-        if (drum == DrumHatClosed) {
-            c.hat = true;
-            c.hatPressN = kShellHatPressN;
-        } else if (drum == DrumHatHalf) {
-            // Half-open: the rims a fraction of a millimetre apart, the clutch's tilt bringing one
-            // side to just touching (so no settling is needed: the rest state is untouched), and
-            // the foot light. Sizzle: a smaller gap and a looser clutch (the top rocks lower and
-            // longer, so it clatters in bursts rather than buzzing).
+        const bool pedal = hatPedalLive(module);
+        if (pedal || drum == DrumHatHalf) {
+            // Half-open key: the rims a fraction of a millimetre apart, the clutch's tilt bringing
+            // one side to just touching (so no settling is needed: the rest state is untouched),
+            // and the foot light. Sizzle: a smaller gap and a looser clutch (the top rocks lower
+            // and longer, so it clatters in bursts rather than buzzing). With the pedal, every hat
+            // key is this pair, and the pedal sets the gap live (see renderCymbal).
             c.hat = true;
             c.hatTiltMm  = kShellHatTiltMm;
-            c.hatGapMm   = kShellHatTiltMm + 0.6 * (1.0 - sizzle);
+            c.hatGapMm   = pedal ? 0.0 : kShellHatTiltMm + 0.6 * (1.0 - sizzle);
             // Rocking: I = m a^2 / 4 (~0.007 kg m^2 for a 14" top) on the clutch felts' angular
             // stiffness k r^2 (felt ~1e5 N/m at ~2 cm): ~12 Hz, ~30 Hz with the nut cranked down.
             // Lightly damped, so once tipped the cymbal keeps rocking and the rim keeps
@@ -1554,6 +1594,9 @@ static void shellSetup(Module* module, DrumVoiceType drum, const Cymbal::Config&
             c.hatLiftHz  = 30.0 + (12.0 - 30.0) * sizzle;
             c.hatTiltHz  = 30.0 + (8.0 - 30.0) * sizzle;
             c.hatClutchQ = 6.0 + (15.0 - 6.0) * sizzle;
+        } else if (drum == DrumHatClosed) {
+            c.hat = true;
+            c.hatPressN = kShellHatPressN;
         }
     } else if (isRide(drum)) {
         c.tipMass = kShellTipMass;          // tip on the bow / bell
@@ -1575,6 +1618,14 @@ static void strikeCymbal(DrumKitState* st, Module* module) {
         ShellCymbal::Config sc;
         shellSetup(module, st->drum, c, sc);
         st->shell.configure(sc);
+        if (isHiHat(st->drum) && hatPedalLive(module)) {
+            if (st->shell.isQuiet(1.0e-6f)) {   // a fresh pair: at rest where the foot holds it
+                if (!st->footChick) st->pedal = hatPedalNow(module);
+                st->shell.setHatGap(hatGapForPedal(st->pedal));
+                st->shell.restOnGap();
+            }   // a fresh pair: at rest where the foot holds it
+            if (st->footChick) return;   // no stick: the pedal's own motion lands the top
+        }
         st->shell.strike(st->velAmp, contact);
         return;
     }
@@ -1591,7 +1642,23 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
         ShellCymbal::Config sc;
         shellSetup(module, st->drum, c, sc);
         st->shell.configure(sc);        // no-op unless a knob moved
-        st->shell.process(outL, outR, (int)count);
+        if (isHiHat(st->drum) && hatPedalLive(module)) {
+            // the pedal moves the gap through the block in short steps, lagging the CC by the
+            // pedal's own response (independent of the host's block size)
+            const double target = hatPedalTarget(module);
+            hatMarkLive(module);
+            constexpr uint32_t kStep = 16;
+            const double k = 1.0 - std::exp(-(double)kStep / (kPedalTau * st->sampleRate));
+            for (uint32_t b = 0; b < count; b += kStep) {
+                const uint32_t n = std::min(kStep, count - b);
+                st->pedal += (target - st->pedal) * k;
+                st->shell.setHatGap(hatGapForPedal(st->pedal));
+                st->shell.setHatClamp(hatClampT60(st->pedal), st->pedal > kPedalClamped);
+                st->shell.process(outL + b, outR + b, (int)n);
+            }
+        } else {
+            st->shell.process(outL, outR, (int)count);
+        }
     } else {
         st->cymbal.configure(c);        // no-op unless a knob moved
         st->cymbal.process(outL, outR, (int)count);
@@ -1616,7 +1683,9 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
     }
     st->agePos += count;
     const bool quiet = shell ? st->shell.isQuiet(1.0e-6f) : st->cymbal.isQuiet();
-    if (quiet || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
+    // a foot chick starts silent: give the pedal time to bring the rims together
+    const bool landing = st->footChick && (double)st->agePos < 0.1 * st->sampleRate;
+    if ((quiet && !landing) || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
 }
 
 // ---- Coupling between the drums ----
@@ -1702,7 +1771,33 @@ struct DrumKitShared : ChokeGroupState {
         renderedBlock = block;
     }
 
+    // Hi-hat pedal (see hatGapForPedal): the CC as sent, and as the pedal follows it.
+    bool     pedalSeen = false;
+    double   pedalTarget = 0.0, pedalNow = 0.0;   // pedalNow: where a pedal lagging the CC is now (block steps)
+    uint64_t hatLiveBlock = 0;     // the last block a hat voice rendered with the pedal
+    bool     footPending = false;  // a foot chick was asked for; the next hat note-on takes it
+    double   footFrom = 0.0;       // the pedal just before that close
+    int      keyMap = 0;           // the current key map (voices keep it current), for that note
+
+    bool controlChange(uint8_t cc, float value, uint8_t& note, uint16_t& velocity) override {
+        if (cc != 4) return false;
+        const double prev = pedalSeen ? pedalTarget : (double)value;
+        if (!pedalSeen) { pedalSeen = true; pedalNow = value; }
+        pedalTarget = value;
+        // closing through the chick gap with no hat sounding: the pedal makes its own sound
+        if (hatGapForPedal(prev) > kPedalChickMm && hatGapForPedal(value) <= kPedalChickMm
+            && block > hatLiveBlock + 1) {
+            footPending = true;
+            footFrom = prev;   // the chick starts where the foot was, still open
+            note = (keyMap == DrumKeyMapGM) ? 44 : 70;   // Pedal Hi-Hat / the StruckKit A# hat
+            velocity = 0x8000;
+            return true;
+        }
+        return false;
+    }
+
     void beginBlock(uint32_t /*activeVoices*/, uint32_t n) override {
+        pedalNow = pedalTarget + (pedalNow - pedalTarget) * std::exp(-(double)n / (kPedalTau * (sampleRate > 0.0 ? sampleRate : 48000.0)));
         n = std::min<uint32_t>(n, kMaxBlock);
         blockStart = writeHead;
         frames = n;
@@ -1739,6 +1834,22 @@ static void setReceiver(DrumKitShared::Receiver& r, double sr, double f0, const 
 }
 
 // The resting drums from the current knobs (cheap: a few cos / exp per block).
+static bool hatPedalLive(Module* module) {
+    auto* ks = static_cast<DrumKitShared*>(module->sharedState);
+    return ks && ks->pedalSeen;
+}
+static double hatPedalTarget(Module* module) {
+    auto* ks = static_cast<DrumKitShared*>(module->sharedState);
+    return ks ? ks->pedalTarget : 0.0;
+}
+static double hatPedalNow(Module* module) {
+    auto* ks = static_cast<DrumKitShared*>(module->sharedState);
+    return ks ? ks->pedalNow : 0.0;
+}
+static void hatMarkLive(Module* module) {
+    if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) ks->hatLiveBlock = ks->block;
+}
+
 static void tuneReceivers(DrumKitShared* ks, Module* module) {
     const double sr = ks->sampleRate;
     Membrane::CoupledMode pair[2];
@@ -1948,6 +2059,12 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
 
     st->chokeGroup = chokeGroupForDrum(st->drum);
     st->choked     = false;
+    st->footChick  = false;
+    if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
+        ks->keyMap = module->getParamValueAsInt(DrumKitParamItemKeyMap);
+        ks->sampleRate = st->sampleRate;
+        if (ks->footPending && isHiHat(st->drum)) { st->footChick = true; st->pedal = ks->footFrom; ks->footPending = false; }
+    }
 
     // Claim the choke group so older voices in it release. triggerChoke is a
     // no-op for NoChokeGroup, so non-hats simply skip this.

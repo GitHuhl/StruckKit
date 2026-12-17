@@ -162,6 +162,8 @@ bool ShellCymbal::prewarm(const Config& c, double sr) {
 }
 
 void ShellCymbal::reset() {
+    mClampRate = 0.0;
+    mClamped = false;
     static const Tables kNone;                 // before the first configure: nothing to read
     const Tables& T = mT ? *mT : kNone;
     mLastPeak = 0.0f;
@@ -234,6 +236,7 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
     std::vector<float> RC, RS, SC, SS;
     std::vector<int>   Mo;
     std::vector<double> Fq;   // each mode's frequency (Hz)
+    int rawLift = -1;         // hats: the top cymbal's rigid lift, before the contact reorder
     const double rS = std::min(c.strikeRadius, 0.999);
     T.mTopHz = 0.0;
     const int budget = std::min(c.maxModes, kMaxModes);
@@ -337,6 +340,7 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
         struct Rigid { double f, q; int kind; };   // kind 0 lift, 1 tilt cos, 2 tilt sin
         const Rigid rig[3] = { { c.hatLiftHz, c.hatClutchQ, 0 }, { c.hatTiltHz, c.hatClutchQ, 1 }, { c.hatTiltHz * 1.07, c.hatClutchQ, 2 } };
         for (const Rigid& g : rig) {
+            if (g.kind == 0) rawLift = (int)A1.size();
             const double w = 2.0 * M_PI * g.f;
             const double r = std::exp(-w / (2.0 * g.q) * dt);
             auto shape = [&](double rr, double th) {
@@ -379,6 +383,7 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
     for (int k = 0; k < T.mCount; ++k) nContact += inContact(k) ? 1 : 0;
     T.mNContact = (nContact + 7) / 8 * 8;
     for (int k = 0; k < T.mCount; ++k) inv[order[k]] = k;
+    T.mLiftIdx = (rawLift >= 0) ? inv[rawLift] : -1;
     auto perm = [&](const std::vector<float>& v, float* dst) {
         std::fill_n(dst, kMaxModes, 0.0f);
         if ((int)v.size() < T.mCount) return;
@@ -487,10 +492,48 @@ void ShellCymbal::process(float* outL, float* outR, int n) {
         return;
     }
     // A pressed (closed) hat's contact is the line loss built into its modes: no point contacts.
-    if (mConfig.hat && mConfig.hatPressN <= 0.0) run<true>(outL, outR, n); else run<false>(outL, outR, n);
+    // Clamped hard (see setHatClamp's clamped flag): the rims cannot part, so the point contacts
+    // carry only the static load; skip them, leaving the clamp's loss to shape the sound.
+    if (mConfig.hat && mConfig.hatPressN <= 0.0 && !mClamped) run<true>(outL, outR, n); else run<false>(outL, outR, n);
+    if (mClampRate > 0.0) {
+        // the rims clamped together by the foot (see setHatClamp): every mode loses alike
+        const float g = (float)std::exp(-mClampRate * (double)n / mSampleRate);
+        const int N = mT->mCount;
+        for (int k = 0; k < N; ++k) { mX1[k] *= g; mX0[k] *= g; }
+    }
     float pk = 0.0f;
     for (int i = 0; i < n; ++i) pk = std::max(pk, std::max(std::fabs(outL[i]), std::fabs(outR[i])));
     mLastPeak = pk;
+}
+
+void ShellCymbal::setHatGap(double gapMm) {
+    if (!mT || !mConfig.hat) return;
+    const Tables& T = *mT;
+    const double d = (gapMm - mConfig.hatGapMm) * 1e-3;
+    for (int j = 0; j < kContacts; ++j) mGap[j] = T.mGapTarget[j] + d;
+}
+
+void ShellCymbal::setHatClamp(double t60, bool clamped) {
+    mClampRate = (t60 > 0.0) ? 6.907755278982137 / t60 : 0.0;
+    if (mClamped && !clamped) restOnGap();   // released: the top resting on the bottom, no pop
+    mClamped = clamped;
+}
+
+void ShellCymbal::restOnGap() {
+    if (!mT || !mConfig.hat) return;
+    const Tables& T = *mT;
+    const int k = T.mLiftIdx;
+    if (k < 0) return;
+    // Pressed (the mean gap below zero): the foot has pulled the top cymbal down onto the bottom
+    // one, so it rests on it, lifted against the pedal spring by the overlap. Placing the lift
+    // there (at rest) starts it at equilibrium to within the Hertz compression, micrometres: no
+    // press transient, no settling run.
+    double g = 0.0, r = 0.0;
+    for (int j = 0; j < kContacts; ++j) { g += mGap[j]; r += T.mRim[j][k]; }
+    g /= kContacts; r /= kContacts;
+    if (g >= 0.0 || std::fabs(r) < 1e-9) return;
+    const float x = (float)(g / r);
+    mX1[k] = mX0[k] = x;
 }
 
 void ShellCymbal::settle() {

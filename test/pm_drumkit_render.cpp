@@ -28,6 +28,7 @@ static constexpr uint32_t kN  = 512;
 
 struct Stereo { std::vector<float> L, R; };
 struct Hit    { double at; uint8_t note; uint16_t vel; };
+static constexpr uint8_t kPedalCC = 255;   // a Hit with this note is the hi-hat pedal (CC 4)
 using Params = std::vector<std::pair<DrumKitParamItem, float>>;
 
 static void setVM(VoiceManager& vm, MIDIParamItem item, float v) {
@@ -55,8 +56,16 @@ static Stereo render(const std::vector<Hit>& hits, double seconds, const Params&
       if (next < hits.size()) {
          const size_t hitPos = (size_t)(hits[next].at * kSR);
          if (hitPos <= pos) {
-            vm.handleMIDIMessage(pm::makeNoteOn(hits[next].note, hits[next].vel));
-            vm.handleMIDIMessage(pm::makeNoteOff(hits[next].note));
+            if (hits[next].note == kPedalCC) {   // the hi-hat pedal: CC 4, vel 0 open .. 0xFFFF closed
+               pm::UmpMessage cc = pm::makeNoteOn(0, 1);
+               cc.status = pm::ump::Status::ControlChange;
+               cc.note = 0; cc.velocity = 0; cc.ccIndex = 4;
+               cc.ccData = (uint32_t)hits[next].vel * 65537u;
+               vm.handleMIDIMessage(cc);
+            } else {
+               vm.handleMIDIMessage(pm::makeNoteOn(hits[next].note, hits[next].vel));
+               vm.handleMIDIMessage(pm::makeNoteOff(hits[next].note));
+            }
             ++next;
             continue;
          }
@@ -433,6 +442,96 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 24; ++i) { seq.push_back({ t, E, (uint16_t)(0x3000 + i * 0x0700) }); t += 0.045; }
       t += 0.8;
       writeWav(outDir + "/snare_study.wav", render(seq, t + 0.5, {}));
+
+      // Hi-hat pedal (CC 4). Pedal moves are sent as a real pedal's stream, a CC every 10 ms.
+      {
+         auto pedalMove = [](std::vector<Hit>& h, double t0, double dur, double from, double to) {
+            const int n = std::max(1, (int)(dur / 0.01));
+            for (int i = 1; i <= n; ++i) {
+               const double p = from + (to - from) * i / n;
+               h.push_back({ t0 + dur * i / n, kPedalCC, (uint16_t)(p * 65535.0) });
+            }
+         };
+         auto sorted = [](std::vector<Hit> h) {
+            std::stable_sort(h.begin(), h.end(), [](const Hit& a, const Hit& b) { return a.at < b.at; });
+            return h;
+         };
+         const uint8_t hat = 70;   // any hat key: with the pedal they are one pair
+         // The hi-hat showcase, one take (pedal CC 4 throughout):
+         //   A  stick dynamics on the closed hat: eighths from ghost to full
+         //   B  the same stroke at every pedal position, a bar each: pressed hard, a light foot,
+         //      just touching, the wash, half open, open
+         //   C  the foot alone: quarter-note chicks; then foot on 2 and 4 under stick eighths
+         //   D  "tsss-chick": an open stroke closed by the foot a beat later, four times
+         //   E  a slow pedal sweep under sixteenths, closed -> open -> closed
+         //   F  a rock groove: kick, snare, closed eighths, a pedal bark (open on the and-of-4,
+         //      foot shut on 1) every bar, the last two bars riding a loose half-open
+         //   G  the half-open wash at Sizzle 0, 0.5 and 1 (a looser clutch, a smaller gap)
+         const double bpm = 104.0, q = 60.0 / bpm, e = q / 2.0;
+         std::vector<Hit> h = { { 0.0, kPedalCC, 0xFFFF } };
+         double tt = 0.2;
+         auto at = [&](double p) { h.push_back({ tt, kPedalCC, (uint16_t)(p * 65535.0) }); };
+         // A
+         for (int i = 0; i < 16; ++i) h.push_back({ tt + i * e, hat, (uint16_t)(0x1800 + i * 0x0E80) });
+         tt += 16 * e + q;
+         // B
+         for (double p : { 1.0, 0.9, 0.82, 0.79, 0.7, 0.0 }) {
+            pedalMove(h, tt - 0.25, 0.2, 1.0, p);
+            for (int i = 0; i < 4; ++i) h.push_back({ tt + i * q, hat, (uint16_t)(i == 0 ? 0xC000 : 0x9000) });
+            tt += 4 * q;
+            pedalMove(h, tt - 0.25, 0.04, p, 1.0);
+            tt += 0.4;
+         }
+         // C
+         at(1.0); tt += q;
+         for (int i = 0; i < 8; ++i) { pedalMove(h, tt + i * q - 0.12, 0.08, 1.0, 0.25); pedalMove(h, tt + i * q - 0.025, 0.025, 0.25, 1.0); }
+         tt += 8 * q;
+         for (int i = 0; i < 16; ++i) {
+            h.push_back({ tt + i * e, hat, (uint16_t)(i % 2 ? 0x6000 : 0x9000) });
+            if (i % 4 == 2) { pedalMove(h, tt + i * e - 0.12, 0.08, 1.0, 0.25); pedalMove(h, tt + i * e - 0.025, 0.025, 0.25, 1.0); }
+         }
+         tt += 16 * e + q;
+         // D
+         for (int i = 0; i < 4; ++i) {
+            pedalMove(h, tt - 0.06, 0.04, 1.0, 0.0);
+            h.push_back({ tt, hat, 0xD000 });
+            pedalMove(h, tt + q - 0.03, 0.03, 0.0, 1.0);
+            tt += 2 * q;
+         }
+         tt += q;
+         // E
+         {
+            const double sx = q / 4.0;
+            for (int i = 0; i < 64; ++i) h.push_back({ tt + i * sx, hat, (uint16_t)(i % 4 == 0 ? 0xC000 : 0x7800) });
+            pedalMove(h, tt, 32 * sx, 1.0, 0.0);
+            pedalMove(h, tt + 32 * sx, 32 * sx, 0.0, 1.0);
+            tt += 64 * sx + q;
+         }
+         // F
+         for (int bar = 0; bar < 4; ++bar) {
+            const double b0 = tt + bar * 8 * e;
+            const bool loose = bar >= 2;
+            for (int i = 0; i < 8; ++i) h.push_back({ b0 + i * e, hat, (uint16_t)(i % 2 ? 0x7000 : 0xB000) });
+            h.push_back({ b0, 60, 0xC000 }); h.push_back({ b0 + 3 * e, 60, 0x9000 }); h.push_back({ b0 + 4 * e, 60, 0xC000 });
+            h.push_back({ b0 + 2 * e, 64, 0xD000 }); h.push_back({ b0 + 6 * e, 64, 0xD000 });
+            if (bar == 2) pedalMove(h, b0 - 0.1, 0.05, 1.0, 0.78);
+            if (!loose) { pedalMove(h, b0 + 7 * e - 0.04, 0.03, 1.0, 0.1); pedalMove(h, b0 + 8 * e - 0.025, 0.025, 0.1, 1.0); }
+         }
+         tt += 32 * e;
+         h.push_back({ tt, 61, 0xE000 }); h.push_back({ tt, 60, 0xE000 }); h.push_back({ tt, hat, 0xE000 });
+         pedalMove(h, tt + 0.5, 0.03, 1.0, 1.0);
+         tt += 3.0;
+         Stereo show = render(sorted(h), tt, {});
+         // G
+         for (float sz : { 0.0f, 0.5f, 1.0f }) {
+            std::vector<Hit> g = { { 0.0, kPedalCC, (uint16_t)(0.79 * 65535.0) } };
+            for (int i = 0; i < 8; ++i) g.push_back({ 0.1 + i * e, hat, (uint16_t)(i % 2 ? 0x8000 : 0xC000) });
+            const Stereo w = render(g, 0.1 + 8 * e + 1.2, { { DrumKitParamItemHatSizzle, sz } });
+            show.L.insert(show.L.end(), w.L.begin(), w.L.end());
+            show.R.insert(show.R.end(), w.R.begin(), w.R.end());
+         }
+         writeWav(outDir + "/hihat_showcase.wav", show);
+      }
 
       // Rim strokes: the rim key at four velocities as a rimshot, cross-stick and rim click; then a
       // bossa-style cross-stick groove (kick, closed hat eighths, cross-stick on the clave pattern).

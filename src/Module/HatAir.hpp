@@ -43,13 +43,12 @@ public:
 
     // gaps: the rim gap at each contact point (m), at the end of this stretch of n samples. The
     // gaps are interpolated linearly from the previous call's. Adds the radiated air to out.
-    void process(const double gaps[kPoints], float* out, int n, float level) {
-        if (!mHave) { std::copy(gaps, gaps + kPoints, mPrev); mHave = true; }
+    // cavity: the mean gap the trapped air sees (the pair's rigid separation), m.
+    void process(const double gaps[kPoints], double cavity, float* out, int n, float level) {
+        if (!mHave) { std::copy(gaps, gaps + kPoints, mPrev); mPrevCav = cavity; mHave = true; }
         const double area = M_PI * mA * mA;
         const double slitPer = kDischarge * 2.0 * M_PI * mA / kPoints;
-        double meanPrev = 0.0, mean = 0.0;
-        for (int j = 0; j < kPoints; ++j) { meanPrev += mPrev[j]; mean += gaps[j]; }
-        meanPrev /= kPoints; mean /= kPoints;
+        const double meanPrev = mPrevCav, mean = cavity;
         for (int i = 0; i < n; ++i) {
             const double u0 = (double)i / n, u1 = (double)(i + 1) / n;
             const double g0 = meanPrev + (mean - meanPrev) * u0;
@@ -60,31 +59,46 @@ public:
             for (int j = 0; j < kPoints; ++j)
                 slit += std::max(kLeak, mPrev[j] + (gaps[j] - mPrev[j]) * (0.5 * (u0 + u1)));
             slit *= slitPer;
-            // p' = p - K dV - K slit dt sign(p) sqrt(2|p|/rho): solve for s = sqrt|p'|
-            const double K = kGammaP0 / V;
-            const double b = mP - K * dV;
-            const double q = K * slit * mDt * std::sqrt(2.0 / kRho);
-            const double s = 0.5 * (-q + std::sqrt(q * q + 4.0 * std::fabs(b)));
-            mP = (b >= 0.0) ? s * s : -s * s;
-            const double Q = slit * ((mP >= 0.0) ? 1.0 : -1.0) * std::sqrt(2.0 * std::fabs(mP) / kRho);
-            out[i] += level * (float)((Q - mQ) / mDt);
+            // The air in the slit has mass (an inertance rho l / S): the flow cannot stop or start
+            // faster than the pressure can push it. Per half-step, Q implicit (the Bernoulli loss is
+            // stiff as the slit closes), then the cavity's pressure from it:
+            //   rho l / S dQ/dt = p - rho Q |Q| / (2 S^2),     dp = -K (dV + Q dt)
+            const double Q0 = mQ;
+            double Q = mQ;
+            for (int h = 0; h < kSub; ++h) {
+                const double dt = mDt / kSub;
+                const double c1 = dt * slit / (kRho * kSlitDepth);
+                const double c2 = dt / (2.0 * kSlitDepth * slit);
+                const double R = Q + c1 * mP;
+                Q = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2 * std::fabs(R))) / (2.0 * c2);
+                // adiabatic stiffness at the air's absolute pressure: it stiffens as it is squeezed and
+                // goes slack towards vacuum, which it can never pass
+                const double K = kGamma * std::max(0.0, kP0 + mP) / V;
+                mP = std::max(-0.99 * kP0, mP - K * (dV / kSub + Q * dt));
+            }
+            out[i] += level * (float)((Q - Q0) / mDt);
             mQ = Q;
         }
         std::copy(gaps, gaps + kPoints, mPrev);
+        mPrevCav = cavity;
     }
 
     bool isQuiet() const { return std::fabs(mP) < 1e-3 && std::fabs(mQ) < 1e-7; }
 
 private:
     static constexpr double kRho       = 1.2;      // kg/m^3
-    static constexpr double kGammaP0   = 1.42e5;   // Pa: adiabatic air
+    static constexpr double kGamma     = 1.4;      // air, adiabatic
+    static constexpr double kP0        = 1.013e5;  // Pa: the atmosphere
     static constexpr double kDischarge = 0.6;      // sharp-edged slit (estimate)
     static constexpr double kCupVolume = 30.0e-6;  // m^3 between the two cups (estimate)
     static constexpr double kLeak      = 20.0e-6;  // m: bronze never seals (estimate)
+    static constexpr int    kSub       = 2;
+    static constexpr double kSlitDepth = 5.0e-3;   // m: the length of the air path between the rims' bevels (estimate)
 
     double mDt = 1.0 / 48000.0, mA = 0.178;
     double mP = 0.0, mQ = 0.0;
     double mPrev[kPoints] = {};
+    double mPrevCav = 0.0;
     bool   mHave = false;
 };
 

@@ -17,6 +17,8 @@
 #include "DrumKitModule.hpp"
 #include "ChokeGroupState.hpp"
 #include "MembraneModes.hpp"
+#include "StickContact.hpp"
+#include "Radiation.hpp"
 #include "Cymbal.hpp"
 #include "ShellCymbal.hpp"
 #include "ModalBank.hpp"
@@ -228,6 +230,7 @@ struct DrumKitState {
     bool     choked        = false; // superseded by a newer hit in the group
     bool     footChick     = false; // hats: started by the pedal closing, no stick
     double   pedal         = 0.0;   // hats: this voice's pedal position, following the CC (see renderCymbal)
+    double   pedalMid      = 0.0;   // the first of the pedal's two lags (so its speed changes smoothly)
 
     // Active-voice synthesis state.
     bool     playing = false;
@@ -235,6 +238,8 @@ struct DrumKitState {
     float    velAmp  = 1.0f;       // velocity-scaled amplitude latched at strike
     uint32_t rng     = 0x1234567u; // noise generator
     float    chokeGain = 1.0f;     // hi-hat fast-release multiplier (1 → 0 on choke)
+    float    physGain  = 1.0f;     // the body's model units -> pressure at 1 m (headPressureGain)
+    double   physKey[8] = {};      // what physGain was computed for
     // Per-hit variation: no stick lands twice on the same spot or with exactly the same force.
     // Latched at each strike: a small offset of the strike radius (heads), and of the velocity.
     float    posJitter = 0.0f;
@@ -460,6 +465,207 @@ static double fillSingleHeadModes(DrumKitState* st, double rho, double monopoleG
     return energy;
 }
 
+
+// ---- Radiation: the heads' sound at 1 m ----
+//
+// The kit's output is sound pressure at one listening point, 1 m from each piece (kListenR), in
+// pascals scaled by one kit-wide constant (kPaToOut). Nothing per piece is set by ear: how loud a
+// drum is against a cymbal follows from the stick, the masses and how each surface radiates.
+//
+// A drum's body bank is ModalBank (unit-energy amplitudes, set by its own radiation and damping
+// choices, which shape its timbre). Its level is set here from the physics, once per change of
+// tuning or strike point (never per sample): for the stroke's impulse J at the strike radius,
+// each table mode of the batter moves at  v = J phi(rho) / M  (M = sigma a^2 for shapes with
+// integral phi^2 = 1 on the unit disc, plus the outside air the m = 0 modes carry, 8/3 rho a^3
+// I0^2 / pi as a piston's), and radiates:
+//
+//   m = 0    a monopole: |p| = rho c k Q / (4 pi r), Q = a^2 I0 v (I0 = integral phi = 2 sqrt(pi) / j).
+//            The (0,1) pair moves both heads (b, s): their sum is the monopole, their difference a
+//            dipole across the shell's depth L, (k L)^2 / 3 as strong in power;
+//   m >= 1   as much head moving out as in: radiation efficiency sigma_m ~ (ka/2)^(2m+2) at low ka,
+//            -> 1 above, |p|^2 = (rho c a)^2 sigma v^2 / (4 pi r^2) (power over the sphere);
+//
+// and no mode radiates more than its surface can (sigma = 1, the same form). The bank is scaled so
+// its total radiated energy (sum of |p|^2 T60 over the modes) equals the physics'. Spherical
+// averages throughout: 1 m from a piece, round it, not on one axis.
+//
+// PROVENANCE: textbook radiation (Morse and Ingard; Fletcher and Rossing ch. 18). Estimates: the
+// stick (kStickMass, kStickSpeed, its tip), the shells' depths, and sigma_m's corner. The stick's
+// impulse is simulated against the head (StickContact), as the kick's beater is.
+static constexpr double kRhoAir  = 1.2;      // kg/m^3
+static constexpr double kCAir    = 343.0;    // m/s
+static constexpr double kListenR = 1.0;      // m
+// One kit-wide number: output 1.0 = this many pascals at 1 m (~143 dB SPL), so the hardest strokes
+// (a full open-hat bark, a hard beater with Kick Mic up) stay under 0 dBFS. The level knob scales it.
+static constexpr double kPaFullScale = 280.0;
+static constexpr double kPaToOut = 1.0 / kPaFullScale;
+// A stick stroke on a drum head: effective tip mass with the hand behind it, tip speed at velocity 1
+// (measured strokes: ~2-10 m/s) (estimates).
+static constexpr double kStickMass        = 0.04;   // kg
+static constexpr double kStickSpeed       = 9.0;    // m/s
+static constexpr double kHeadFilmSigma    = 0.30;   // kg/m^2, a coated single-ply film (Head Type scales it)
+// The tip on a head (StickContact): hickory into a film that wraps round it, softer than on bronze;
+// the head's modes above kStickHeadTopHz barely take momentum (estimates).
+static constexpr StickContact::Tip kStickHeadTip = { 5.0e8, 1.5, 0.2 };
+static constexpr double kStickHeadTopHz = 3000.0;
+
+struct HeadGeom { double radius, depth, sigma; };   // m, m, kg/m^2
+
+// Pressure at 1 m per unit of the bank's drive, for the table fillHeadModes left in st->bodyModes
+// (the (0,1) pair first, then kMembraneIndex[1..]). impulsePerArea: N s per unit of the burst the bank
+// is driven with (1 for a stick, whose simulated force is the burst, in N s per sample). modelLevel: the gain the render already gives the bank
+// (divided out: the result scales the voice's whole output). Cached on its inputs.
+// The heads' banks are scaled by physGain after rendering: "rung out" is judged at the output, as
+// before (kModalSilence there), so a loud head is not cut off sooner, nor a quiet one kept longer.
+static inline float headSilence(const DrumKitState* st) {
+    return st->physGain > 0.0f ? kModalSilence / st->physGain : kModalSilence;
+}
+// ShellCymbal's output is in pascals: the same output level as before as its silence.
+static constexpr float kShellQuietPa = (float)(1.0e-6 * kPaFullScale);
+static inline double hannContactGain(double f, double T);
+static constexpr double kResidualTopHz = 12000.0;
+static constexpr int    kResidualTopModes = 12;
+static constexpr double kResidualRadiation = 0.35;
+static constexpr double kResidualDampTilt  = 1.6;
+static float headPressureGain(DrumKitState* st, const Membrane::CoupledMode pair[2], double f0, double t60,
+                              double tilt, double bodyEnergy, const HeadGeom& g, double impulsePerArea,
+                              double modelLevel, double stickSpeed = 0.0) {
+    const double a = g.radius, rc = kRhoAir * kCAir, r = kListenR;
+    const double ceil2 = rc * rc * a * a / (4.0 * M_PI * r * r);   // |p|^2 per v^2 at sigma = 1, one face
+    const double nyq = 0.45 * st->sampleRate;
+    const int nb = st->bodyMaterial.count;
+    const double key[8] = { f0, t60, tilt, bodyEnergy, pair[0].b, pair[1].b, g.radius * g.sigma,
+                            impulsePerArea + stickSpeed + 1e-3 * st->strikeLen + st->beaterArea };
+    if (std::equal(key, key + 8, st->physKey)) return st->physGain;
+    std::copy(key, key + 8, st->physKey);
+
+    // A stick stroke: simulated against the head's modes (StickContact), for the energy it really
+    // gives each of them. The bank keeps its own burst (the tone as voiced); the voice is scaled so
+    // the energy it radiates is the simulated stroke's (sum over modes of |p|^2 T60).
+    double stickJ = 0.0;
+    float stick[DrumKitState::kBeaterMax];
+    int   stickLen = 0;
+    if (stickSpeed > 0.0) {
+        StickContact::Mode sm[ModalBank::kMaxModes];
+        int ns = 0;
+        for (int i = 0; i < nb && i < kMembraneIndexCount + 1; ++i) {
+            const int k = (i < 2) ? 0 : i - 1;
+            const MembraneModeIndex& mi = kMembraneIndex[k];
+            const double f = f0 * (double)st->bodyModes[i].ratio, phi = st->strikeWeights[k];
+            if (f >= kStickHeadTopHz || phi == 0.0) continue;
+            const double I0 = (mi.m == 0) ? 2.0 * std::sqrt(M_PI) / mi.j : 0.0;
+            const double M = g.sigma * a * a + 8.0 / 3.0 * kRhoAir * a * a * a * I0 * I0 / M_PI;
+            sm[ns++] = { 2.0 * M_PI * f, M, phi * ((i < 2) ? pair[i].b : 1.0) };
+        }
+        stickJ = StickContact::impulse(kStickMass, stickSpeed, kStickHeadTip, sm, ns, st->sampleRate,
+                                       stick, DrumKitState::kBeaterMax, &stickLen);
+    }
+
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < nb; ++i) {
+        const int k = (i < 2) ? 0 : i - 1;
+        if (k >= kMembraneIndexCount) break;
+        const MembraneModeIndex& mi = kMembraneIndex[k];
+        const ModalMode& md = st->bodyModes[i];
+        const double f = f0 * (double)md.ratio;
+        if (f >= nyq) continue;
+        const double T = std::max(1e-4, t60 * (double)md.damp * std::pow((double)md.ratio, -tilt));
+        const double A = (double)md.amp / std::sqrt(bodyEnergy);          // the bank's peak per unit area
+        const double kw = 2.0 * M_PI * f / kCAir;
+        const double phi = st->strikeWeights[k];
+        // the head's waves are slower than sound (c_m = 2 pi a f0 / j01): only its rim radiates
+        // beyond low ka (Radiation.hpp)
+        const double sEdge = Radiation::cap(Radiation::edge(2.0 * M_PI * a * f0 / kMembraneIndex[0].j / kCAir, kw,
+                                                            2.0 * M_PI * a, M_PI * a * a), kw * a);
+        // what drives this mode: the bank's burst (per unit area), and the real stroke (N s)
+        const double w = 2.0 * M_PI * f / st->sampleRate;
+        double B2, X2;
+        if (st->beaterLen > 0 && st->beaterArea > 0.0) {         // the kick: its burst is its beater's force
+            B2 = StickContact::power(st->beaterF, st->beaterLen, w) / (st->beaterArea * st->beaterArea);
+            X2 = B2 * impulsePerArea * impulsePerArea;
+        } else {
+            const double hg = hannContactGain(f, (double)st->strikeLen / st->sampleRate);
+            B2 = hg * hg;
+            // the simulated contact's own spectrum: what it really gives the mode (an instantaneous
+            // impulse would hand a light head more energy than the stick has)
+            X2 = (stickLen > 0) ? StickContact::power(stick, stickLen, w) : 0.0;
+        }
+        double p2;
+        if (mi.m == 0) {
+            const double I0 = 2.0 * std::sqrt(M_PI) / mi.j;
+            const double M = g.sigma * a * a + 8.0 / 3.0 * kRhoAir * a * a * a * I0 * I0 / M_PI;
+            const double mono = rc * kw / (4.0 * M_PI * r);
+            double p0, p1;
+            if (i < 2) {
+                const double q = phi * pair[i].b / M;                       // modal velocity per N s
+                const double vb = pair[i].b * q, vs = pair[i].s * q;
+                const double Qb = -vb * a * a * I0, Qs = vs * a * a * I0;   // outward volume flows
+                const double Qm = Qb + Qs, Qd = 0.5 * (Qs - Qb), kL = kw * g.depth;
+                p0 = mono * mono * (Qm * Qm + kL * kL * Qd * Qd / 3.0);
+                p1 = ceil2 * sEdge * (vb * vb + vs * vs);
+            } else {
+                const double v = phi / M, Q = v * a * a * I0;
+                p0 = mono * mono * Q * Q;
+                p1 = ceil2 * sEdge * v * v;
+            }
+            p2 = (p0 > 0.0 && p1 > 0.0) ? p0 * p1 / (p0 + p1) : 0.0;
+        } else {
+            const double v = phi / (g.sigma * a * a);
+            const double x = std::pow(0.5 * kw * a, 2.0 * (mi.m + 1));
+            p2 = ceil2 * v * v * Radiation::combine(x / (1.0 + x), sEdge);
+        }
+        num += p2 * T * X2;
+        den += A * A * T * B2;
+    }
+    // The modes above the table (the residual bands, see Residual): as many as Weyl's law gives, each
+    // at the residual's own amplitude and decay on the model's side; on the physics' side each moves
+    // at phi / M with phi^2 at its mean over the head (1 / pi), radiates from the rim (sEdge), and
+    // gets the stroke's spectrum there. Both sides, or the head's crack would be left out of the match.
+    {
+        const double j01  = kMembraneIndex[0].j;
+        const double rTop = kMembraneIndex[kMembraneIndexCount - 1].j / j01;
+        const double fLo = f0 * rTop, fHi = std::min(kResidualTopHz, nyq);
+        double topAmp2 = 0.0;
+        int topCount = 0;
+        for (int i = nb - 1; i >= 0 && topCount < kResidualTopModes; --i) {
+            if (st->bodyModes[i].damp != 1.0f) continue;
+            topAmp2 += (double)st->bodyModes[i].amp * st->bodyModes[i].amp;
+            ++topCount;
+        }
+        if (fLo * 1.1 < fHi && topCount > 0) {
+            const double modeA2 = topAmp2 / topCount / bodyEnergy * kResidualRadiation * kResidualRadiation;
+            const double M = g.sigma * a * a;
+            const double cm = 2.0 * M_PI * a * f0 / j01;
+            constexpr int kBands = 24;
+            const double step = std::log(fHi / fLo) / kBands;
+            for (int b = 0; b < kBands; ++b) {
+                const double f  = fLo * std::exp((b + 0.5) * step);
+                const double df = f * step;
+                const double dN = j01 * j01 * (f / f0) * df / (4.0 * f0);
+                const double T  = t60 * std::pow(rTop, -tilt) * std::pow(f / fLo, -kResidualDampTilt);
+                const double kw = 2.0 * M_PI * f / kCAir, w = 2.0 * M_PI * f / st->sampleRate;
+                const double sE = Radiation::cap(Radiation::edge(cm / kCAir, kw, 2.0 * M_PI * a, M_PI * a * a), kw * a);
+                const double p2 = ceil2 * sE / (M_PI * M * M);             // per (N s)^2
+                double B2, X2;
+                if (st->beaterLen > 0 && st->beaterArea > 0.0) {
+                    B2 = StickContact::power(st->beaterF, st->beaterLen, w) / (st->beaterArea * st->beaterArea);
+                    X2 = B2 * impulsePerArea * impulsePerArea;
+                } else {
+                    const double hg = hannContactGain(f, (double)st->strikeLen / st->sampleRate);
+                    B2 = hg * hg;
+                    X2 = (stickLen > 0) ? StickContact::power(stick, stickLen, w) : 0.0;
+                }
+                num += dN * p2 * T * X2;
+                den += dN * modeA2 * T * B2;
+            }
+        }
+    }
+    // per unit of the bank's drive: a stick's burst has area velAmp x force (startStrike)
+    const double drive = (st->beaterLen > 0) ? 1.0 : (double)st->strikeScale * (st->strikeLen <= 1 ? 1.0 : 0.5 * st->strikeLen);
+    st->physGain = (den > 0.0 && drive > 0.0) ? (float)(std::sqrt(num / den) / drive * kPaToOut / modelLevel) : 0.0f;
+    return st->physGain;
+}
+
 // ---- Residual: the head's modes above the table ----
 //
 // The mode table stops at ~7.5 f0 (40 modes, the bank holds 64), but a head keeps having modes all
@@ -476,15 +682,15 @@ static double fillSingleHeadModes(DrumKitState* st, double rho, double monopoleG
 // dN per Hz is j01^2 r / (4 f0); and the strike's contact spectrum (a Hann bump, so a soft hit's
 // longer contact darkens it, as in the bank) and force scale it the same way they scale the modes.
 
-static constexpr double kResidualTopHz = 12000.0;
-static constexpr int    kResidualTopModes = 12;   // table modes averaged for the top amplitude
+// kResidualTopHz : declared above headPressureGain
+// kResidualTopModes : declared above headPressureGain
 // Two departures from the table's physics up here, both set by ear. Radiation: the head's waves
 // (34-72 m/s) are far slower than sound, so a high mode's many out-of-phase patches largely cancel
 // in the air; the table, all ~1 radiators, ignores this, and down there it barely matters. Damping:
 // the head's losses climb faster with frequency than the table's tilt, so a stick's bright attack is
 // gone within a few tens of milliseconds.
-static constexpr double kResidualRadiation = 0.35;  // amplitude factor
-static constexpr double kResidualDampTilt  = 1.6;   // T60 ~ r^-tilt above the table's top
+// kResidualRadiation : declared above headPressureGain
+// kResidualDampTilt : declared above headPressureGain
 
 // Magnitude spectrum of a Hann contact of length T at frequency f, normalised to 1 at DC.
 static inline double hannContactGain(double f, double T) {
@@ -767,7 +973,8 @@ static inline double snareWireDamping(double tension) { return 0.3 + 0.9 * tensi
 static constexpr double kSnareRimshotRho  = 0.92;
 static constexpr double kSnarePitchDrop   = 0.04;   // tension modulation at a full-velocity hit
 static constexpr double kSnarePitchTau    = 0.025;
-static constexpr double kSnareBodyLevel   = 0.44;
+static constexpr double kSnareBodyLevel   = 0.44;   // the body against the wires, shell, ticks (set by ear)
+static constexpr double kSnareDepth       = 0.14;   // m (5.5")
 static constexpr double kSnareWireLevel   = 0.64;   // at Wires = 1
 static constexpr double kStickTickTau     = 0.0004; // s
 static constexpr double kStickTickLevel   = 0.10;
@@ -825,6 +1032,11 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     const double driveEnergy = fillHeadModes(st, rho, pair, pairDamp, kSnareDriveRefMonopole, kSnareAxisymDamp);
     const double bodyEnergy = fillHeadModes(st, rho, pair, pairDamp, kSnareMonopoleGain, kSnareAxisymDamp);
     const int    nb         = st->bodyMaterial.count;
+    {
+        const HeadGeom geom = { 7.0 * 0.0254, kSnareDepth, kHeadFilmSigma / (head.fMul * head.fMul) };
+        headPressureGain(st, pair, f0, t60, (double)tilt, bodyEnergy, geom, 1.0,
+                         kSnareBodyLevel * kOutScale, kStickSpeed * std::max(0.01, (double)st->velAmp));
+    }
 
     // The wires see the resonant head: just the coupled pair moves it.
     for (int i = 0; i < 2; ++i) {
@@ -909,8 +1121,8 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
         }
     }
 
-    if (st->strikePos < 0 && t > 0.3 && st->bank.isSilent(kModalSilence)
-        && st->wireBank.isSilent(kModalSilence) && st->wires.isQuiet()) {
+    if (st->strikePos < 0 && t > 0.3 && st->bank.isSilent(headSilence(st))
+        && st->wireBank.isSilent(headSilence(st)) && st->wires.isQuiet()) {
         st->playing = false;
     }
 }
@@ -992,6 +1204,11 @@ static void renderTom(DrumKitState* st, Module* module, float level,
         resoSustain[i] = 1.0 / (shareBatter + shareReso / kTomResoSustain);
     }
     const double bodyEnergy = fillHeadModes(st, rho, pair, resoSustain, kTomMonopoleGain, kTomAxisymDamp);
+    {
+        const HeadGeom geom = { a, 1.6 * a, kHeadFilmSigma / (head.fMul * head.fMul) };   // depth ~0.8 x diameter
+        headPressureGain(st, pair, f0, t60, (double)tilt, bodyEnergy, geom, 1.0,
+                         kTomBodyLevel * kOutScale, kStickSpeed * std::max(0.01, (double)st->velAmp));
+    }
     st->bank.setMaterial(st->bodyMaterial);
     st->bank.invalidate();                      // table contents change under a stable pointer
     st->bank.setModeCount(st->bodyMaterial.count);
@@ -1043,7 +1260,7 @@ static void renderTom(DrumKitState* st, Module* module, float level,
     }
 
     // The residual's slowest band lives far shorter than the (0,1) pair, so the bank decides.
-    if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(kModalSilence)) { st->playing = false; }
+    if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(headSilence(st))) { st->playing = false; }
 }
 
 // ---- Kick ----
@@ -1123,7 +1340,7 @@ static constexpr double kKickBodyLevel    = 0.85;   // the beater's long push le
 
 static constexpr double kBeaterMass     = 0.08;    // kg at the face: head, shaft and pedal referred to it (estimate)
 static constexpr double kBeaterSpeedMax = 4.5;     // m/s at velocity 1 (estimate)
-static constexpr double kHeadSigma      = 0.30;    // kg/m^2, a coated single-ply film (Head Type scales it)
+static constexpr double kHeadSigma      = kHeadFilmSigma;
 static constexpr double kHeadEh         = 1.1e6;   // N/m: Mylar, E 4.5 GPa x 0.25 mm (scales with the film)
 static constexpr double kBeaterHeadTopHz = 1500.0;  // head modes simulated under the beater
 static constexpr double kBeaterFaceRadius = 0.02;  // m: the face's contact patch (estimate)
@@ -1132,8 +1349,8 @@ static constexpr double kBeaterApproach   = 0.5e-3; // m: the simulation starts 
 // texture; a felt dome's hollow), and what escapes regardless (felt is porous; plastic barely).
 static constexpr double kAirFaceVolFlat = 0.05e-6, kAirFaceVolFelt = 2.0e-6;   // m^3
 static constexpr double kAirLeakFlat    = 2.0e-7,  kAirLeakFelt    = 3.0e-4;   // m^2
-// Air radiation, dQ/dt -> output: the same scale as the hi-hat's (kHatAirLevel x its gain).
-static constexpr double kAirRadiation   = 3.5e-5;
+// Air radiation, dQ/dt -> pressure at 1 m: a monopole, rho / (4 pi r).
+static constexpr double kAirRadiation   = kRhoAir / (4.0 * M_PI * kListenR);
 static constexpr double kKickMicCloseGain = 20.0;   // 1 m / 5 cm: the near-field lift at Kick Mic = 1
 // faces (estimates: felt in piano-hammer felt's range, hard plastic as Hertz on a ~2 cm face). The
 // head's stretching, not the face, sets most of the contact: ~10 ms at full strength to ~15 ms
@@ -1265,12 +1482,17 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             const double V   = airVol + faceArea * gap;
             const double dV  = -(v - zv) * faceArea * (gap > 0.0 ? 1.0 : 0.0) * dt;
             const double slit = slitPer * gap + airLeak;
-            const double Kp  = 1.42e5 / V;
-            const double bb  = airP - Kp * dV;
-            const double q   = Kp * slit * dt * std::sqrt(2.0 / 1.2);
-            const double sq  = 0.5 * (-q + std::sqrt(q * q + 4.0 * std::fabs(bb)));
-            airP = (bb >= 0.0) ? sq * sq : -sq * sq;
-            const double Q = slit * (airP >= 0.0 ? 1.0 : -1.0) * std::sqrt(2.0 * std::fabs(airP) / 1.2);
+            // the air in the ring has mass (inertance rho l / S, l ~ the face's half radius): its flow
+            // cannot stop the instant the face lands (as a massless Bernoulli jet would, in one step).
+            // Q implicit against the jet's loss; then the trapped air's pressure, adiabatic at its
+            // absolute pressure (never below vacuum).
+            const double l  = 0.5 * b;
+            const double c1 = dt * slit / (1.2 * l);
+            const double c2 = dt / (2.0 * l * slit);
+            const double R  = airQ + c1 * airP;
+            const double Q  = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2 * std::fabs(R))) / (2.0 * c2);
+            const double Kp = 1.4 * std::max(0.0, 1.013e5 + airP) / V;
+            airP = std::max(-0.99 * 1.013e5, airP - Kp * (dV + Q * dt));
             airAcc += (Q - airQ) / dt;
             airQ = Q;
         }
@@ -1306,6 +1528,14 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
     const double pairDamp[2] = { 1.0, kKickPortLoss };
     const double bodyEnergy = fillHeadModes(st, kKickStrikeRho, pair, pairDamp, kKickMonopoleGain, kKickAxisymDamp,
                                             kKickHigherMonopole);
+    {
+        const HeadGeom geom = { (st->drum == DrumKick2 ? 10.0 : 11.0) * 0.0254, 0.40,
+                                kHeadSigma / (headType(module).fMul * headType(module).fMul) };
+        headPressureGain(st, pair, spec.f0, spec.t60, (double)tilt, bodyEnergy, geom, kBeaterRefImpulse,
+                         kKickBodyLevel * kOutScale);
+    }
+    // the beater's air and patch are in pascals at 1 m: to output units, against the voice's gain
+    const float airScale = (st->physGain > 0.0f) ? (float)kPaToOut / st->physGain : 0.0f;
     st->bank.setMaterial(st->bodyMaterial);
     st->bank.invalidate();
     st->bank.setModeCount(st->bodyMaterial.count);
@@ -1350,7 +1580,7 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
             // squeezes from under its face (simulateBeater)
             float hit = (float)(renderResidual(st, nr, residBP, residGain, residTau, t, contactSec) * residScale);
             if (st->agePos < (uint64_t)st->beaterLen)
-                hit += (st->beaterAir[st->agePos] * micGain + st->beaterPatch[st->agePos] * (micGain - 1.0f)) * level;
+                hit += (st->beaterAir[st->agePos] * micGain + st->beaterPatch[st->agePos] * (micGain - 1.0f)) * level * airScale;
             const float shell = st->shellRing.tick(0.5f * (bL[i] + bR[i])) * shellGain;
             outL[base + i] = bL[i] * bodyGain + hit + shell;
             outR[base + i] = bR[i] * bodyGain + hit + shell;
@@ -1358,7 +1588,7 @@ static void renderKick(DrumKitState* st, Module* module, float level, float* out
         }
     }
 
-    if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(kModalSilence)) { st->playing = false; }
+    if (st->strikePos < 0 && t > 0.1 && st->bank.isSilent(headSilence(st))) { st->playing = false; }
 }
 
 // ---- Hand drums: congas, bongos, timbales ----
@@ -1662,16 +1892,9 @@ static constexpr double kHatOpenGap      = 50.0;    // thicknesses: never touche
 static constexpr double kHatStrikeRadius = 0.7;     // stick tip on the top cymbal's bow
 static constexpr double kHatChokeTau     = 0.006;   // ~6 ms fast-release when a newer hat chokes us
 // Output levels, set by ear so full-velocity strokes peak just under full scale.
-static constexpr double kCrashLevel      = 0.85;
-static constexpr double kRideLevel       = 0.7;
-static constexpr double kTipTrim         = 0.35;    // a tip stroke's sharper transient peaks higher
-static constexpr double kHatLevel        = 0.55;
 // Shell model (crashes, open hat): its output is in physical units, so its own levels (set by ear
 // so full-velocity strokes peak like the rest of the kit), and its stick (estimates): the crash
 // shoulder with the arm behind it, the tip for hats and bow strokes.
-static constexpr double kShellCrashLevel    = 1.3;    // x mass relative to a 20" at 0.85 mm, see renderCymbal
-static constexpr double kShellHatLevel      = 2.2;
-static constexpr double kShellRideLevel     = 4.6;
 static constexpr double kShellHatPressN     = 60.0;   // N: a foot holding the hat closed (estimate)
 static constexpr double kShellHatTiltMm     = 0.25;   // the clutch's tilt across the rim (estimate)
 static constexpr double kShellShoulderMass  = 0.08;   // kg
@@ -1760,6 +1983,10 @@ static constexpr double kPedalMeet    = 0.82;   // pedal travel where the rims m
 static constexpr double kPedalOpenMm  = 15.0;   // rim gap fully open
 static constexpr double kPedalPressMm = 0.8;    // overlap fully pressed: the foot's load (set by ear)
 static constexpr double kPedalTau     = 0.003;  // s: the pedal, rod and spring's lag behind the CC
+// A foot on the pedal moves the rim at most ~1 m/s (estimate: a fast close from fully open takes
+// ~15 ms), whatever the controller does; the gap per unit of pedal travel (open -> touching).
+static constexpr double kPedalMaxSpeed   = 1.0;                         // m/s
+static constexpr double kPedalGapPerUnit = kPedalOpenMm / kPedalMeet;   // mm per unit of CC
 static constexpr double kPedalChickMm = 2.0;    // closing through this gap with no hat ringing: a foot chick
 static inline double hatGapForPedal(double p) {
     p = std::max(0.0, std::min(1.0, p));
@@ -1772,7 +1999,7 @@ static inline double hatGapForPedal(double p) {
 // harder the foot, the shorter the ring, down to the closed key's (~0.1 s) at full press. A light
 // foot just past touching leaves the loose, sloshy closed sound (set by ear).
 static constexpr double kPedalClampT60 = 0.10;
-static constexpr float  kHatAirLevel   = 2.0e-5f; // the escaping air's dQ/dt -> output, against the cymbals' (set by ear)
+static constexpr float  kHatAirLevel   = (float)(kRhoAir / (4.0 * M_PI * kListenR));   // dQ/dt -> Pa at 1 m (a monopole)
 static constexpr double kPedalClamped  = 0.88;   // beyond this the rims cannot part: contacts skipped
 static inline double hatClampT60(double p) {
     if (p <= kPedalMeet) return 0.0;
@@ -1844,8 +2071,9 @@ static void strikeCymbal(DrumKitState* st, Module* module) {
         shellSetup(module, st->drum, c, sc);
         st->shell.configure(sc);
         if (isHiHat(st->drum) && hatPedalLive(module)) {
-            if (st->shell.isQuiet(1.0e-6f)) {   // a fresh pair: at rest where the foot holds it
+            if (st->shell.isQuiet(kShellQuietPa)) {   // a fresh pair: at rest where the foot holds it
                 if (!st->footChick) st->pedal = hatPedalNow(module);
+                st->pedalMid = st->pedal;
                 st->hatAir.setup(st->sampleRate, sc.diameterInch);
                 st->shell.setHatGap(hatGapForPedal(st->pedal));
                 st->shell.restOnGap();
@@ -1874,10 +2102,15 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
             const double target = hatPedalTarget(module);
             hatMarkLive(module);
             constexpr uint32_t kStep = 16;
-            const double k = 1.0 - std::exp(-(double)kStep / (kPedalTau * st->sampleRate));
+            // two lags of half the pedal's time each: the rim accelerates rather than leaping to speed
+            const double k = 1.0 - std::exp(-(double)kStep / (0.5 * kPedalTau * st->sampleRate));
             for (uint32_t b = 0; b < count; b += kStep) {
                 const uint32_t n = std::min(kStep, count - b);
-                st->pedal += (target - st->pedal) * k;
+                // a foot moves the rim at most kPedalMaxSpeed: however fast the CC jumps, the cymbal
+                // takes its time to shut (and the air between them is squeezed out at that rate)
+                const double maxStep = kPedalMaxSpeed * 1e3 * n / st->sampleRate / kPedalGapPerUnit;
+                st->pedalMid += (target - st->pedalMid) * k;
+                st->pedal += std::max(-maxStep, std::min(maxStep, (st->pedalMid - st->pedal) * k));
                 st->shell.setHatGap(hatGapForPedal(st->pedal));
                 st->shell.setHatClamp(hatClampT60(st->pedal), st->pedal > kPedalClamped);
                 st->shell.process(outL + b, outR + b, (int)n);
@@ -1886,8 +2119,11 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
                 if (hatGapForPedal(st->pedal) > 3.0 && st->hatAir.isQuiet()) { st->hatAir.reset(); continue; }
                 double gaps[HatAir::kPoints];
                 st->shell.rimGaps(gaps);
+                // a pair not yet built reports "far apart" (1 m): no air to squeeze
+                const double cav = st->shell.cavityGap();
+                if (cav > 0.05) { st->hatAir.reset(); continue; }
                 float air[kStep] = {};
-                st->hatAir.process(gaps, air, (int)n, kHatAirLevel);
+                st->hatAir.process(gaps, cav, air, (int)n, kHatAirLevel);
                 for (uint32_t i = 0; i < n; ++i) { outL[b + i] += air[i]; outR[b + i] += air[i]; }
             }
         } else {
@@ -1898,16 +2134,8 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
         st->cymbal.process(outL, outR, (int)count);
     }
 
-    const bool  hat  = isHiHat(st->drum);
-    // Shell crashes: the same stroke moves a lighter cymbal (smaller or thinner) much harder, so a
-    // 14" would sit ~7 dB over a 20" at the same knob; scaling by mass (area x thickness, relative
-    // to a 20" at 0.85 mm) keeps them level-matched as a kit and leaves the tone to the physics.
-    const double shellArea = (double)c.diameterInch * c.diameterInch / 400.0 * (c.thicknessMm / 0.85);
-    double familyLevel = shell ? (hat ? kShellHatLevel : isRide(st->drum) ? kShellRideLevel : kShellCrashLevel * shellArea)
-                       : hat ? kHatLevel : isRide(st->drum) ? kRideLevel : kCrashLevel;
-    if (st->drum == DrumCrash1 || st->drum == DrumCrash2)
-        familyLevel *= 1.0 - kTipTrim * (double)module->getParamValue(DrumKitParamItemCrashStroke);
-    const float gain = (float)(familyLevel * kOutScale) * level;
+    // ShellCymbal's output is pressure at 1 m already (its own physics sets each size and stroke)
+    const float gain = (float)kPaToOut * level;
     const float chokePerSample = (float)std::exp(-1.0 / (st->sampleRate * kHatChokeTau));
     for (uint32_t i = 0; i < count; ++i) {
         // Choke: a newer hi-hat (the pedal closing, or another stroke) fast-releases this one.
@@ -1916,7 +2144,7 @@ static void renderCymbal(DrumKitState* st, Module* module, float level,
         outR[i] *= gain * st->chokeGain;
     }
     st->agePos += count;
-    const bool quiet = shell ? st->shell.isQuiet(1.0e-6f) : st->cymbal.isQuiet();
+    const bool quiet = shell ? st->shell.isQuiet(kShellQuietPa) : st->cymbal.isQuiet();
     // a foot chick starts silent: give the pedal time to bring the rims together
     const bool landing = st->footChick && (double)st->agePos < 0.1 * st->sampleRate;
     if ((quiet && !landing) || (st->choked && st->chokeGain < 1.0e-4f)) st->playing = false;
@@ -2297,7 +2525,7 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
     if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
         ks->keyMap = module->getParamValueAsInt(DrumKitParamItemKeyMap);
         ks->sampleRate = st->sampleRate;
-        if (ks->footPending && isHiHat(st->drum)) { st->footChick = true; st->pedal = ks->footFrom; ks->footPending = false; }
+        if (ks->footPending && isHiHat(st->drum)) { st->footChick = true; st->pedal = ks->footFrom; st->pedalMid = st->pedal; ks->footPending = false; }
     }
 
     // Claim the choke group so older voices in it release. triggerChoke is a
@@ -2306,36 +2534,6 @@ void MIDIDrumKitModule(const pm::UmpMessage& message, Module* module)
         if (auto* choke = static_cast<ChokeGroupState*>(module->sharedState)) {
             st->ownedChokeGen = choke->triggerChoke(st->chokeGroup);
         }
-    }
-}
-
-// ---- Kit balance ----
-//
-// Each drum's level above comes from its own physics and was set by ear one piece at a time, which
-// left the kit out of proportion (the cymbals ~8 LU over the snare, the kick buried). These trims
-// put the pieces where a kit sits from the drummer's seat / the overheads, as loudness relative to
-// the snare at the same playing strength (max momentary loudness, BS.1770: test/kit_balance.py
-// measures it). The targets are a judgement, stated here to be moved; each trim is target minus
-// what the untrimmed kit measured at velocity 0.75. Applied after the coupling bus (which models
-// the drums' physical sound, not the mix) and before the voice output. Percussion is untrimmed.
-static inline double kitTrimDb(DrumVoiceType d) {
-    switch (d) {
-        case DrumKick:       return  -0.9;   // target  -1.0, measured  -0.1
-        case DrumKick2:      return  -0.9;   // target  -1.0, measured  -0.1
-        case DrumSnare:      return  +0.0;   // target  +0.0, measured  +0.0
-        case DrumSnare2:     return  -0.4;   // target  +3.0, measured  +3.4
-        case DrumTomLow:     return  -4.3;   // target  -1.0, measured  +3.3
-        case DrumTomMid:     return  -1.9;   // target  -1.0, measured  +0.9
-        case DrumTomHigh:    return  -0.9;   // target  -1.5, measured  -0.6
-        case DrumHatClosed:  return  -1.8;   // target  -9.0, measured  -7.2
-        case DrumHatHalf:    return  -6.6;   // target  -6.0, measured  +0.6
-        case DrumHatOpen:    return  -6.6;   // target  -4.0, measured  +2.6
-        case DrumCrash1:     return  -8.5;   // target  -1.0, measured  +7.5
-        case DrumCrash2:     return  -6.7;   // target  -2.0, measured  +4.7
-        case DrumRide:       return -10.0;   // target  -6.0, measured  +4.0
-        case DrumRideBell:   return  -7.3;   // target  -4.0, measured  +3.3
-        case DrumSnareCross: case DrumSnareRimClick: return 0.0;   // quiet by their physics
-        default:             return 0.0;
     }
 }
 
@@ -2431,18 +2629,15 @@ static const KPBuffPair* processDrumKit(uint32_t count, Module* module)
         std::fill_n(outR, count, 0.0f);
     }
 
+    // The heads' banks to pressure at 1 m (headPressureGain); the cymbals are there already.
+    if (st->playing && (isKick || isSnare || isTom)) {
+        const float g = st->physGain;
+        for (uint32_t i = 0; i < count; ++i) { outL[i] *= g; outR[i] *= g; }
+    }
     // Coupling: this voice's sound pushes on the other drums; the first voice in a block runs them.
     if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
         if (st->playing || st->drum != DrumNone)
             ks->addSource(coupleSourceOf(st->drum), outL, outR, count, level > 0.0f ? 1.0f / level : 0.0f);
-    }
-    if (st->playing) {
-        // with the pedal every hat key is the one pair (the half-open key's physics): one trim, so
-        // open and closed differ only as the physics makes them
-        const DrumVoiceType bal = (isHiHat(st->drum) && hatPedalLive(module)) ? DrumHatHalf : st->drum;
-        const float trim = (float)std::pow(10.0, kitTrimDb(bal) / 20.0);
-        if (trim != 1.0f)
-            for (uint32_t i = 0; i < count; ++i) { outL[i] *= trim; outR[i] *= trim; }
     }
     if (auto* ks = static_cast<DrumKitShared*>(module->sharedState)) {
         if (ks->renderedBlock != ks->block) {

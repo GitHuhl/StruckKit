@@ -3,7 +3,8 @@
 
 Each stroke's level is its maximum momentary loudness (ITU-R BS.1770 K-weighting, 400 ms window,
 stereo sum), the measure a listener's sense of "how loud was that hit" tracks best. Printed in LU
-relative to the snare, next to the kit's targets (see kKitTrimDb in DrumKitModule.cpp).
+relative to the snare. The levels come from the physics (pressure at 1 m, see "Radiation: the
+heads' sound at 1 m" in DrumKitModule.cpp); nothing per piece is trimmed.
 
 usage: kit_balance.py <render dir>
 """

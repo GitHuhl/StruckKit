@@ -103,6 +103,8 @@ public:
     void restOnGap();
     // Hats: the gap between the rims at each contact point now (m; < 0 = pressed into each other).
     void rimGaps(double* gaps) const;
+    // hats: the mean gap the air between the pair sees (the pedal's gap and the top's rigid lift), m
+    double cavityGap() const;
 
     void process(float* outL, float* outR, int n);
 
@@ -168,6 +170,11 @@ private:
         double mDL[kContacts] = {}, mDR[kContacts] = {};   // sum_k c_k rim_jk out_k: output per N
         double mDA[kContacts] = {};       // sum_k c_k rim_jk a_k: L per N
         double mHertzK = 0.0, mHuntCrossley = 0.0;
+        // the stick's view (strike): the top's modes with a shape at the stick, in table order
+        int    mStickN = 0;
+        double mStickY = 0.0;             // the plate's point mobility above the simulated modes, 1 / (8 sqrt(D rho h))
+        alignas(32) double mStickW[kMaxModes] = {}, mStickM[kMaxModes] = {}, mStickPhi[kMaxModes] = {};
+        alignas(32) double mStickOT[kMaxModes] = {};   // output per unit modal velocity, squared, x decay time
     };
     static constexpr size_t kCacheSize = 24;
     static std::shared_ptr<const Tables> build(const Config& c, double sampleRate);
@@ -185,6 +192,7 @@ private:
     // stroke
     int    mStrikePos = -1, mStrikeLen = 1;
     double mStrikeForce = 0.0;            // peak of the Hann force pulse (N)
+    static constexpr int kStrikeMax = 4096;
     double mLastStrain = 0.0;
     float  mNextL = 0.0f, mNextP = 0.0f;  // stretch sums of the latest x, for the next sample
     float  mLastPeak = 0.0f;              // largest |output| of the last process() call

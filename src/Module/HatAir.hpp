@@ -45,6 +45,8 @@ public:
     // gaps are interpolated linearly from the previous call's. Adds the radiated air to out.
     // cavity: the mean gap the trapped air sees (the pair's rigid separation), m.
     void process(const double gaps[kPoints], double cavity, float* out, int n, float level) {
+        // a jump no foot could make in one step (the pair re-seated as a voice starts): start afresh
+        if (mHave && std::fabs(cavity - mPrevCav) > 1.0e-3) reset();
         if (!mHave) { std::copy(gaps, gaps + kPoints, mPrev); mPrevCav = cavity; mHave = true; }
         const double area = M_PI * mA * mA;
         const double slitPer = kDischarge * 2.0 * M_PI * mA / kPoints;
@@ -69,8 +71,14 @@ public:
                 const double dt = mDt / kSub;
                 const double c1 = dt * slit / (kRho * kSlitDepth);
                 const double c2 = dt / (2.0 * kSlitDepth * slit);
-                const double R = Q + c1 * mP;
-                Q = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2 * std::fabs(R))) / (2.0 * c2);
+                // viscosity in the slit (Poiseuille, 12 mu l / (w h^3), h its mean height)
+                const double w  = 2.0 * M_PI * mA;
+                const double hs = std::max(slit / (kDischarge * w), 1e-5);
+                const double Rv = 12.0 * 1.8e-5 * kSlitDepth / (w * hs * hs * hs);
+                const double den = 1.0 + c1 * Rv;
+                const double R = (Q + c1 * mP) / den;
+                const double c2v = c2 / den;
+                Q = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2v * std::fabs(R))) / (2.0 * c2v);
                 // adiabatic stiffness at the air's absolute pressure: it stiffens as it is squeezed and
                 // goes slack towards vacuum, which it can never pass
                 const double K = kGamma * std::max(0.0, kP0 + mP) / V;

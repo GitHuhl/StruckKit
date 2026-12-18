@@ -495,9 +495,10 @@ static double fillSingleHeadModes(DrumKitState* st, double rho, double monopoleG
 static constexpr double kRhoAir  = 1.2;      // kg/m^3
 static constexpr double kCAir    = 343.0;    // m/s
 static constexpr double kListenR = 1.0;      // m
-// One kit-wide number: output 1.0 = this many pascals at 1 m (~143 dB SPL), so the hardest strokes
-// (a full open-hat bark, a hard beater with Kick Mic up) stay under 0 dBFS. The level knob scales it.
-static constexpr double kPaFullScale = 280.0;
+// One kit-wide number: output 1.0 = this many pascals at 1 m (~137.5 dB SPL): the hardest strokes
+// (a full rim click, the loudest kick tunings) peak at about -1 dBFS. Kick Mic at its top is a mic
+// at 5 cm, not 1 m: a hard beater there can exceed it, as a real close mic's preamp would.
+static constexpr double kPaFullScale = 150.0;
 static constexpr double kPaToOut = 1.0 / kPaFullScale;
 // A stick stroke on a drum head: effective tip mass with the hand behind it, tip speed at velocity 1
 // (measured strokes: ~2-10 m/s) (estimates).
@@ -1489,8 +1490,15 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             const double l  = 0.5 * b;
             const double c1 = dt * slit / (1.2 * l);
             const double c2 = dt / (2.0 * l * slit);
-            const double R  = airQ + c1 * airP;
-            const double Q  = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2 * std::fabs(R))) / (2.0 * c2);
+            // and viscosity: a slit a fraction of a millimetre high is a Poiseuille channel, its
+            // resistance 12 mu l / (w h^3) (w the ring's length, h the gap): it damps the trapped
+            // air's ringing to a thud, as felt and the head's own rough surface do
+            const double hg = std::max(gap, 1e-5);
+            const double Rv = 12.0 * 1.8e-5 * l / (2.0 * M_PI * b * hg * hg * hg);
+            const double den = 1.0 + c1 * Rv;
+            const double R  = (airQ + c1 * airP) / den;
+            const double c2v = c2 / den;
+            const double Q  = (R >= 0.0 ? 1.0 : -1.0) * (-1.0 + std::sqrt(1.0 + 4.0 * c2v * std::fabs(R))) / (2.0 * c2v);
             const double Kp = 1.4 * std::max(0.0, 1.013e5 + airP) / V;
             airP = std::max(-0.99 * 1.013e5, airP - Kp * (dV + Q * dt));
             airAcc += (Q - airQ) / dt;

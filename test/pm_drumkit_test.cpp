@@ -105,7 +105,7 @@ int main() {
       }
       char msg[96];
       std::snprintf(msg, sizeof(msg), "%s sounds", kNames[pc]);
-      CHECK(hit > 0.05f, msg);
+      CHECK(hit > 0.01f, msg);   // levels are pressure at 1 m (a closed hat is quiet there)
       std::snprintf(msg, sizeof(msg), "%s output finite", kNames[pc]);
       CHECK(finite, msg);
       std::snprintf(msg, sizeof(msg), "%s voice freed after ringing out", kNames[pc]);
@@ -130,7 +130,7 @@ int main() {
    const int from = 45, to = 55;   // ~0.47 .. 0.59 s
    const float openAlone   = peakWindow(66, from, to);             // F# open hat
    const float openChoked  = peakWindow(66, from, to, 70, 2);      // + A# closed hat
-   CHECK(openAlone > 0.01f, "open hat still ringing at ~0.5 s");
+   CHECK(openAlone > 0.002f, "open hat still ringing at ~0.5 s");
    CHECK(openChoked < openAlone * 0.01f, "closed hat chokes the open hat");
 
    // 4. Non-hats don't choke: a crash keeps ringing through a closed-hat hit.

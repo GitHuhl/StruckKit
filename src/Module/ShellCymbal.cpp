@@ -260,7 +260,6 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
     auto emit = [&](const std::vector<Cand>& list, double hX, double aX, double t60Cap, double radGain,
                     uint32_t seed, bool isBottom, int cap) {
         const double massX = kDensity * hX * aX * aX;
-        const double fRadX = kRadiationKa * kSpeedOfSound / (2.0 * M_PI * aX);
         // Closed hat: the pedal presses the rims together all the way round. Bronze on bronze
         // under that line load micro-slips as the plate bends: dry friction, mu p, regularised to a
         // dashpot below kLineSlipEps, on each mode's in-plane slip at the rim ((h/2) dphi/dr), plus the
@@ -287,14 +286,15 @@ std::shared_ptr<const ShellCymbal::Tables> ShellCymbal::build(const Config& c, d
             }
             const double ak  = isBottom ? 0.0 : 2.0 / (M_PI * Rc) * mean;
             const double bk  = isBottom ? 0.0 : x.lam * x.lam / (2.0 * M_PI * aX * aX);
-            // sqrt(sigma): the plate's size against the wavelength (low ka), and below coincidence only
-            // its rim radiates (Radiation.hpp; the bending wave's speed sqrt(w kB h) against c's)
+            // sqrt(sigma). Low ka: a free plate's faces radiate in opposite phase, so even its m = 0
+            // modes are dipoles, and each nodal diameter adds an order: sigma ~ (ka/2)^(2m + 4).
+            // Below coincidence only the rim radiates (Radiation.hpp; the bending wave's speed
+            // sqrt(w kB h) against c's). The smaller governs.
             const double kAc = 2.0 * M_PI * x.f / kSpeedOfSound;
             const double alpha = std::sqrt(2.0 * M_PI * x.f * kBendingSpeed * hX) / kSpeedOfSound;
-            const double xr = (x.f / fRadX) * (x.f / fRadX);
+            const double xr = std::pow(0.5 * kAc * aX, 2.0 * x.m + 4.0);
             const double rad = std::sqrt(Radiation::combine(xr / (1.0 + xr),
-                                                            Radiation::cap(Radiation::edge(alpha, kAc, 2.0 * M_PI * aX, M_PI * aX * aX),
-                                                                           kAc * aX)));
+                                                            Radiation::edge(alpha, kAc, 2.0 * M_PI * aX, M_PI * aX * aX)));
             double t60 = std::max(0.02, std::min(t60Cap, 2.2 / (c.lossFactor * x.f)));
             const double phiR  = (c.hat) ? shapeAt(x.table, x.m, x.lam, 0.999) : 0.0;
             const double dPhiR = (c.hat) ? (phiR - shapeAt(x.table, x.m, x.lam, 0.989)) / 0.010 : 0.0;

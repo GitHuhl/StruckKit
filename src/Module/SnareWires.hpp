@@ -28,11 +28,18 @@
 //  sloppy; tight ones only leave the head on the first big cycles of a hard hit and snap straight
 //  back, a short crisp burst.
 //
-//  Framework-free, like ModalBank. The caller supplies the resonant head's displacement per sample
-//  (positive = out of the drum, towards the wires) and mixes the returned wire sound.
+//  Framework-free, like ModalBank. The caller supplies the resonant head's displacement per sample in
+//  metres (positive = out of the drum, towards the wires); the returned sound is pressure at 1 m (Pa).
 //
-//  PROVENANCE: the contact mechanics are physical. The strand count, spreads, wire resonance
-//  coil mode table, contact time and the tension -> (fw, p) mapping are set by ear, and marked.
+//  Units are SI throughout, so the wires' level is the physics', not a mix setting: each landing
+//  gives the snare-side head the strand's momentum (m_s (closing speed)), ringing its higher modes,
+//  which radiate as the batter's do (Radiation.hpp: multipoles at low ka, the rim beyond); the
+//  strand's own coil rings at its closing speed and radiates as a thin cylinder (a dipole,
+//  sigma = (pi^2 / 4) (ka)^3), which is why most of a snare's buzz is the head the wires slap.
+//
+//  PROVENANCE: the contact mechanics and the radiation are physical. Estimates, marked: the strand
+//  count, spreads, mass and size, the coil mode table and contact time, the snare-side film, and the
+//  tension -> (fw, preload) mapping.
 //
 
 #ifndef SnareWires_hpp
@@ -42,6 +49,7 @@
 #include <cstdint>
 
 #include "MembraneModes.hpp"
+#include "Radiation.hpp"
 
 class SnareWires {
 public:
@@ -82,11 +90,12 @@ public:
     }
 
     // Is the rattle over (no strand in flight, no impact energy left ringing)?
-    bool isQuiet(double threshold = 1.0e-6) const {
+    // (coil modes in m/s, head modes in m)
+    bool isQuiet(double coilThreshold = 1.0e-5, double headThreshold = 1.0e-10) const {
         for (const Strand& s : mStrands) if (!s.inContact) return false;
         for (int i = 0; i < kCoilModes; ++i)
-            for (int k = 0; k < kStrands; ++k) if (std::fabs(mY1[i][k]) >= threshold) return false;
-        for (int k = 0; k < mNHead; ++k) if (std::fabs(mX1[k]) >= threshold) return false;
+            for (int k = 0; k < kStrands; ++k) if (std::fabs(mY1[i][k]) >= coilThreshold) return false;
+        for (int k = 0; k < mNHead; ++k) if (std::fabs(mX1[k]) >= headThreshold) return false;
         return true;
     }
 
@@ -124,15 +133,21 @@ public:
                 if (!s.inContact) {
                     const double closing = (hv - s.vel) * mSampleRate;
                     if (closing > 0.0) {
-                        mHit[k] += (float)(closing * kImpactGain);
+                        mHit[k] += (float)closing;   // m/s: the coil rings at the speed it landed
                     }
                 }
                 // The head carries the strand: whatever changes the strand's velocity to the head's
                 // is an impulse the head gives it, and the strand gives back (less the steady load
                 // of the preload, which the head's rest shape already holds).
-                react[k] = (hv - s.vel) - mK[k] * mPreload[k];
+                // An inelastic contact that conserves momentum: strand and head (its local modal
+                // mass, M / sum phi^2, against the strand's) end at a common speed. The (0,1) pair,
+                // driven by the whole drum, is taken as too heavy to feel one strand.
+                // (the preload's steady pull, which the head's rest shape holds, left out)
+                const double sv = s.vel + mK[k] * mPreload[k];
+                const double vc = hv + (sv - hv) * mMu[k] / (1.0 + mMu[k]);
+                react[k] = (float)(vc - sv);
                 s.pos = h;
-                s.vel = hv;
+                s.vel = vc;
                 s.inContact = true;
             } else {
                 s.inContact = false;
@@ -140,7 +155,7 @@ public:
         }
 
         // The strands' reactions on the head's higher modes (two-pole update per mode, the reaction
-        // as a velocity kick of mass ratio kStrandMass), and what those modes radiate.
+        // as a velocity kick of mass ratio m_s / (sigma a^2)), and what those modes radiate.
         // (the force on every mode as strand-by-strand rows: no per-mode horizontal sums)
         alignas(32) float fq[kHeadModesPad] = {};
         for (int k = 0; k < kStrands; ++k) {
@@ -151,9 +166,9 @@ public:
         double headOut = 0.0;
         for (int q = 0; q < mNHead; ++q) {
             const float f = fq[q];
-            float xn = mA1[q] * mX1[q] + mA2[q] * mX0[q] - (float)kStrandMass * mB[q] * f;
+            float xn = mA1[q] * mX1[q] + mA2[q] * mX0[q] - mKick[q] * f;
             if (std::fabs(xn) < 1.0e-20f) xn = 0.0f;   // no denormals while it rings out
-            headOut += mRad[q] * (xn - mX1[q]);
+            headOut += mRad[q] * (xn - mX1[q]);         // mRad: Pa per (m per sample)
             mX0[q] = mX1[q];
             mX1[q] = xn;
         }
@@ -181,10 +196,10 @@ public:
                 y1[k] = y;
                 acc += mSign[k] * y;
             }
-            coil += acc;
+            coil += acc * mCoilRad[i];
         }
         for (int k = 0; k < kStrands; ++k) mHit[k] = 0.0f;
-        return (float)(kCoilMix * coil + kHeadMix * headOut);
+        return (float)(coil + headOut);
     }
 
 private:
@@ -208,18 +223,27 @@ private:
                 const double x = f * kContactSec;   // Hann pulse spectrum, 1 at DC
                 const double hann = (x < 1e-6) ? 1.0
                     : std::fabs(std::sin(M_PI * x) / (M_PI * x * (1.0 - x * x + 1e-9)));
-                mBi[i][k] = (float)((1.0 - rf * rf) * std::sin(w) * kCoilGain[i] * hann);
+                // peak ring = the landing's speed x the mode's share (shares normalised to unit energy)
+                mBi[i][k] = (float)(std::sin(w) * kCoilGain[i] / coilNorm() * hann);
             }
+        // each coil mode's radiation: a thin cylinder, a dipole across it, sigma = (pi^2/4)(ka)^3
+        // (capped at 1), over its surface 2 pi a L; |p| at 1 m (sphere average) per m/s
+        for (int i = 0; i < kCoilModes; ++i) {
+            const double ka = 2.0 * M_PI * kCoilHz[i] / kC * kCoilRadius;
+            const double sig = std::fmin(1.0, 0.25 * M_PI * M_PI * ka * ka * ka);
+            const double S = 2.0 * M_PI * kCoilRadius * kStrandLength;
+            mCoilRad[i] = (float)(kRhoC * std::sqrt(sig * S / (4.0 * M_PI)) / kListenR);
+        }
         for (int k = 0; k < kStrands; ++k) mSign[k] = (k & 1) ? -1.0f : 1.0f;   // either side of the bundle
     }
 
 
-    // Set by ear: tension raises the strands' own frequency and their preload together, as
-    // tightening the strainer does. Displacements are in the head units DrumKit feeds in (~0.1 at
-    // a full-velocity stroke).
+    // Estimates: tension raises the strands' own frequency and their preload together, as
+    // tightening the strainer does. The preload is how far the strands' rest line sits inside the
+    // head (m): 0.03 .. 0.3 mm, against a snare-side head that moves ~0.3-1.5 mm on a forte stroke.
     void updatePreload() {
         const double fw = 60.0 * std::pow(5.0, (double)mTension);     // Hz: 60 .. 300
-        const double p  = 0.0015 * std::pow(10.0, (double)mTension);  // 0.0015 .. 0.015
+        const double p  = 3.0e-5 * std::pow(10.0, (double)mTension);  // m: 0.03 .. 0.3 mm
         for (int k = 0; k < kStrands; ++k) {
             const double w = 2.0 * M_PI * fw * kTuneSpread[k] / mSampleRate;
             mK[k]       = w * w;
@@ -275,24 +299,56 @@ private:
             mA1[q] = (float)(2.0 * r * std::cos(w));
             mA2[q] = (float)(-r * r);
             mB[q]  = (float)(std::sin(w) / w);                      // a velocity kick, per-sample units
+            // shapes with integral phi^2 = 1 on the unit disc (modal mass sigma a^2)
             const double norm = 1.0 / (std::sqrt(M_PI) * std::fabs(std::cyl_bessel_j(md.m + 1, md.j)))
                               * (md.m == 0 ? 1.0 : std::sqrt(2.0));
             for (int k = 0; k < kStrands; ++k) {
                 const double rr = strandRadius(k);
                 const double side = (k & 1) ? -1.0 : 1.0;   // cos(m * pi) on the far side
-                mPhi[q][k] = (float)(norm * std::cyl_bessel_j(md.m, md.j * rr) * ((md.m & 1) ? side : 1.0)
-                           * kHeadShapeScale);
+                mPhi[q][k] = (float)(norm * std::cyl_bessel_j(md.m, md.j * rr) * ((md.m & 1) ? side : 1.0));
             }
             for (int k = 0; k < kStrands; ++k) mPhiT[k][q] = mPhi[q][k];
-            // radiation: m = 0 modes pump air (monopole), the rest largely cancel (set by ear)
-            mRad[q] = (float)((md.m == 0 ? 1.0 : 0.35) * norm);
+            // the strands' momentum into the mode: mass ratio m_s / (sigma a^2) per unit shape
+            // (shared among the strands that land on it together: all 16 at once is the rigid limit,
+            // so the kick is divided by 1 + their total mass over the mode's, which keeps the
+            // one-sample-late exchange passive)
+            double s2 = 0.0;
+            for (int k = 0; k < kStrands; ++k) s2 += (double)mPhi[q][k] * mPhi[q][k];
+            mKick[q] = (float)(mB[q] * kMassRatio / (1.0 + kMassRatio * s2));
+            // radiation, |p| at 1 m per modal velocity (sphere average): an m = 0 mode is a monopole
+            // at low ka (volume a^2 I0 v), an m >= 1 one a multipole, (ka/2)^(2m+2); the film's
+            // waves are slower than sound, so beyond that only its rim radiates (Radiation.hpp)
+            const double a = kHeadRadius, kw = 2.0 * M_PI * f / kC;
+            const double cm = 2.0 * M_PI * a * mHeadF / j01;
+            const double sE = Radiation::edge(cm / kC, kw, 2.0 * M_PI * a, M_PI * a * a);
+            double sig;
+            if (md.m == 0) {
+                const double I0 = 2.0 * std::sqrt(M_PI) / md.j;
+                sig = Radiation::combine(kw * kw * a * a * I0 * I0 / (4.0 * M_PI), sE);
+            } else {
+                const double x = std::pow(0.5 * kw * a, 2.0 * (md.m + 1));
+                sig = Radiation::combine(x / (1.0 + x), sE);
+            }
+            mRad[q] = (float)(kRhoC * a * std::sqrt(sig / (4.0 * M_PI)) / kListenR * mSampleRate);
+        }
+        for (int k = 0; k < kStrands; ++k) {
+            double s2 = 0.0;
+            for (int q = 0; q < mNHead; ++q) s2 += (double)mPhi[q][k] * mPhi[q][k];
+            mMu[k] = kMassRatio * s2;
         }
     }
-    // Set by ear: the strands' share of the head's moving mass, the head-shape units against the
-    // caller's head units, and the head modes' radiation against the noise and coils.
-    static constexpr double kStrandMass     = 0.06;
-    static constexpr double kHeadShapeScale = 0.3;
-    static constexpr double kHeadMix        = 150.0;
+    // The snare-side head (a 14" drum) and the strands (estimates): a thin film (3 mil, ~0.11
+    // kg/m^2), each modelled strand ~1.8 g (a 20-strand set of ~35 g, its end plates shared), a
+    // coil ~2 mm across and 0.3 m long. A strand's momentum against the head's modal mass.
+    static constexpr double kHeadRadius   = 7.0 * 0.0254;
+    static constexpr double kResoSigma    = 0.11;
+    static constexpr double kStrandKg     = 0.0018;
+    static constexpr double kMassRatio    = kStrandKg / (kResoSigma * kHeadRadius * kHeadRadius);
+    static constexpr double kCoilRadius   = 0.001;
+    static constexpr double kStrandLength = 0.30;
+    static constexpr double kC = 343.0, kRhoC = 1.2 * 343.0, kListenR = 1.0;
+    float    mKick[kHeadModes] = {};
+    double   mMu[kStrands] = {};   // strand mass over the head's local modal mass at it
     double   mHeadF = 0.0, mHeadT60 = 0.0, mHeadTilt = 0.0;
     int      mNHead = 0;
     float    mA1[kHeadModes] = {}, mA2[kHeadModes] = {}, mB[kHeadModes] = {}, mRad[kHeadModes] = {};
@@ -310,11 +366,14 @@ private:
                                                       0.026, 0.023, 0.020, 0.018 };
     static constexpr double kCoilGain[kCoilModes] = { 1.00, 0.95, 0.95, 0.90, 0.90, 0.85,
                                                       0.85, 0.80, 0.75, 0.70 };
-    static constexpr double kCoilMix    = 70.0;    // set by ear: the strands' radiation
+    static double coilNorm() {
+        double e = 0.0;
+        for (int i = 0; i < kCoilModes; ++i) e += kCoilGain[i] * kCoilGain[i];
+        return std::sqrt(e);
+    }
+    float mCoilRad[kCoilModes] = {};
     static constexpr double kContactSec = 6.0e-5;  // steel on a plastic film (Hertz, estimate)
     static constexpr double kOnHeadT60  = 0.3;     // a strand lying on the head: its ring times this
-
-    static constexpr double kImpactGain = 1.0 / 800.0;   // set by ear: per (unit/s) of closing speed
 
     double   mSampleRate = 48000.0;
     float    mTension    = -1.0f;   // forces the first setTension through

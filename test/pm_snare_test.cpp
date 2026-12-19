@@ -21,7 +21,7 @@ static int g_fails = 0;
 
 static constexpr double kSR = 48000.0;
 
-// Drive the wires with a decaying sinusoidal head motion; return RMS output and the time (s) of
+// Drive the wires with a decaying sinusoidal head motion (m: 1.4 mm is a hard stroke's); return RMS output and the time (s) of
 // the last sample louder than 1% of the peak.
 struct WireRun { double rms; double lastLoud; };
 static WireRun runWires(float tension, double amp, double hz = 232.0, double t60 = 0.3) {
@@ -98,13 +98,13 @@ int main() {
       const WireRun still = runWires(0.5f, 0.0);
       CHECK(still.rms == 0.0, "wires resting on a still head make no sound");
 
-      const WireRun tiny = runWires(0.5f, 0.0005);
+      const WireRun tiny = runWires(0.5f, 7e-6);
       CHECK(tiny.rms < 1e-6, "head motion below the lift-off threshold leaves the wires silent");
 
-      const WireRun soft = runWires(0.5f, 0.02), hard = runWires(0.5f, 0.1);
+      const WireRun soft = runWires(0.5f, 2.9e-4), hard = runWires(0.5f, 1.4e-3);
       CHECK(hard.rms > soft.rms * 1.5, "a harder hit rattles the wires harder");
 
-      const WireRun loose = runWires(0.0f, 0.1), tight = runWires(1.0f, 0.1);
+      const WireRun loose = runWires(0.0f, 1.4e-3), tight = runWires(1.0f, 1.4e-3);
       CHECK(loose.lastLoud > tight.lastLoud * 2.0, "loose wires rattle on much longer than tight ones");
       std::printf("  wires: rms soft %.4f hard %.4f; rattle lasts loose %.0f ms, default %.0f ms, tight %.0f ms\n",
                   soft.rms, hard.rms, 1000 * loose.lastLoud, 1000 * hard.lastLoud, 1000 * tight.lastLoud);

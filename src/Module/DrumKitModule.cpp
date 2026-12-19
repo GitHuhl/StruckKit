@@ -240,6 +240,8 @@ struct DrumKitState {
     float    chokeGain = 1.0f;     // hi-hat fast-release multiplier (1 → 0 on choke)
     float    physGain  = 1.0f;     // the body's model units -> pressure at 1 m (headPressureGain)
     double   physKey[8] = {};      // what physGain was computed for
+    double   pairXB[2] = {};       // the (0,1) pair: the real stroke's N s per unit of the bank's burst, at each
+    double   wireMeters = 0.0;     // snare: metres of snare-side head motion per unit of the wire bank's head signal
     // Per-hit variation: no stick lands twice on the same spot or with exactly the same force.
     // Latched at each strike: a small offset of the strike radius (heads), and of the velocity.
     float    posJitter = 0.0f;
@@ -591,6 +593,7 @@ static float headPressureGain(DrumKitState* st, const Membrane::CoupledMode pair
             // impulse would hand a light head more energy than the stick has)
             X2 = (stickLen > 0) ? StickContact::power(stick, stickLen, w) : 0.0;
         }
+        if (i < 2) st->pairXB[i] = (B2 > 0.0) ? std::sqrt(X2 / B2) : 0.0;
         double p2;
         if (mi.m == 0) {
             const double I0 = 2.0 * std::sqrt(M_PI) / mi.j;
@@ -976,7 +979,7 @@ static constexpr double kSnarePitchDrop   = 0.04;   // tension modulation at a f
 static constexpr double kSnarePitchTau    = 0.025;
 static constexpr double kSnareBodyLevel   = 0.44;   // the body against the wires, shell, ticks (set by ear)
 static constexpr double kSnareDepth       = 0.14;   // m (5.5")
-static constexpr double kSnareWireLevel   = 0.64;   // at Wires = 1
+static constexpr double kSnareWireLevel   = 1.0;    // at Wires = 1: the wires as they are (SI, SnareWires)
 static constexpr double kStickTickTau     = 0.0004; // s
 static constexpr double kStickTickLevel   = 0.10;
 static constexpr double kRimCrackTau      = 0.003;  // s
@@ -1052,6 +1055,24 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
     for (int i = 0; i < 2; ++i) wireEnergy += (double)st->wireModes[i].amp * st->wireModes[i].amp;
     const double wireScale = (driveEnergy > 0.0) ? std::sqrt(wireEnergy / driveEnergy) : 0.0;
     const double headScale = wireScale * 1.41421356;   // undo the wire bank's centre pan (spread 0)
+    // The wires' head signal in metres: each pair mode moves the snare-side head's centre by
+    // phi(0) s q / w, q = phi(rho) b X / M the modal velocity the real stroke (X, N s) gives it;
+    // against the signal the wire bank makes of the same mode (amp / sqrt(energy) x headScale per
+    // unit burst). The two modes' ratios, weighted by how much each carries.
+    {
+        const double a = 7.0 * 0.0254, j01 = kMembraneIndex[0].j;
+        const double I0 = 2.0 * std::sqrt(M_PI) / j01;
+        const double M = kHeadFilmSigma / (head.fMul * head.fMul) * a * a + 8.0 / 3.0 * kRhoAir * a * a * a * I0 * I0 / M_PI;
+        const double phi0 = 1.0 / (std::sqrt(M_PI) * std::fabs(std::cyl_bessel_j(1, j01)));
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < 2; ++i) {
+            const double Hm = std::fabs((double)st->wireModes[i].amp) / std::sqrt(std::max(1e-30, wireEnergy)) * headScale;
+            const double w = 2.0 * M_PI * f0 * pair[i].ratio;
+            const double r = phi0 * std::sqrt(std::max(1e-30, wireEnergy)) * st->pairXB[i] / (M * w * headScale);
+            num += r * Hm * Hm; den += Hm * Hm;
+        }
+        st->wireMeters = (den > 0.0) ? num / den : 0.0;
+    }
 
     for (ModalBank* b : { &st->bank, &st->wireBank }) {
         b->invalidate();   // tables change under stable pointers
@@ -1077,7 +1098,8 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
 
     // --- render ---
     const float bodyGain = (float)(kSnareBodyLevel * kOutScale) * level * kModalPanComp;
-    const float wireGain = (float)(wiresLv * kOutScale) * level;
+    // the wires return Pa at 1 m; physGain is applied to the whole voice after this, so divide it out
+    const float wireGain = (st->physGain > 0.0f) ? (float)(wiresLv * kPaToOut) * level / st->physGain : 0.0f;
     const BiquadBP tickBP = rs ? makeBandpass(rs->tickHz, rs->tickQ, sr)
                                : makeBandpass(rimshot ? 3200.0 : 5000.0, rimshot ? 1.4 : 0.6, sr);
     const double   tickTau   = rs ? rs->tickTau : rimshot ? kRimCrackTau : kStickTickTau;
@@ -1101,7 +1123,7 @@ static void renderSnare(DrumKitState* st, Module* module, float level,
 
         for (int i = 0; i < n; ++i) {
             t = (double)st->agePos / sr;
-            const double head = (double)wL[i] * headScale;
+            const double head = (double)wL[i] * headScale * st->wireMeters;   // m
             const float  wire = st->wires.process(head) * wireGain;
 
             double tick = 0.0;
@@ -2442,9 +2464,11 @@ static void renderCoupling(DrumKitShared* ks, Module* module, float level, float
         // The snare's wires: only worth running while the head could lift a strand (a tenth of the
         // lightest preload) or the wires are still settling.
         if (r == 0 && (resoPeak > 1.0e-4f || !ks->wires.isQuiet())) {
-            const float wg = wiresLv * (float)kOutScale * level;
+            // a resting snare's head: the default snare's head units -> m (renderSnare's wireMeters)
+            constexpr double kCoupleWireMeters = 0.0143;
+            const float wg = wiresLv * (float)kPaToOut * level;
             for (uint32_t i = 0; i < count; ++i) {
-                const float w = ks->wires.process(reso[i]) * wg;
+                const float w = ks->wires.process(reso[i] * kCoupleWireMeters) * wg;
                 outL[i] += w;
                 outR[i] += w;
             }

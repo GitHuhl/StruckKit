@@ -57,6 +57,8 @@ public:
 
     void setSampleRate(double sr) {
         mSampleRate = sr;
+        mPfHa = std::exp(-2.0 * M_PI * (kC / (2.0 * M_PI * kHeadRadius)) / sr);
+        mPfLa = 1.0 - std::exp(-2.0 * M_PI * 10000.0 / sr);
         updateFilters();
         updatePreload();
     }
@@ -84,6 +86,7 @@ public:
         for (int k = 0; k < kHeadModes; ++k) mX1[k] = mX0[k] = 0.0;
         for (Strand& s : mStrands) { s.pos = 0.0; s.vel = 0.0; s.inContact = true; }
         mHeadPrev = 0.0;
+        mPfX = mPfH = mPfL = 0.0;
         for (int i = 0; i < kCoilModes; ++i)
             for (int k = 0; k < kStrands; ++k) mY1[i][k] = mY2[i][k] = 0.0f;
         for (int k = 0; k < kStrands; ++k) mHit[k] = 0.0f;
@@ -96,6 +99,7 @@ public:
         for (int i = 0; i < kCoilModes; ++i)
             for (int k = 0; k < kStrands; ++k) if (std::fabs(mY1[i][k]) >= coilThreshold) return false;
         for (int k = 0; k < mNHead; ++k) if (std::fabs(mX1[k]) >= headThreshold) return false;
+        if (std::fabs(mPfL) > 1.0e-6 || std::fabs(mPfH) > 1.0e-6) return false;
         return true;
     }
 
@@ -113,6 +117,7 @@ public:
             for (int k = 0; k < kStrands; ++k) { hm[k] += ph[k] * x; hmv[k] += ph[k] * v; }
         }
         float react[kStrands] = {};   // what the head gave each strand this sample (beyond the rest load)
+        double slap = 0.0;            // ... summed over the strands landing this sample
 
         for (int k = 0; k < kStrands; ++k) {
             Strand& s = mStrands[k];
@@ -146,6 +151,7 @@ public:
                 const double sv = s.vel + mK[k] * mPreload[k];
                 const double vc = hv + (sv - hv) * mMu[k] / (1.0 + mMu[k]);
                 react[k] = (float)(vc - sv);
+                if (!s.inContact) slap += vc - sv;   // (one carried along is the head's own motion)
                 s.pos = h;
                 s.vel = vc;
                 s.inContact = true;
@@ -158,6 +164,17 @@ public:
         // as a velocity kick of mass ratio m_s / (sigma a^2)), and what those modes radiate.
         // (the force on every mode as strand-by-strand rows: no per-mode horizontal sums)
         alignas(32) float fq[kHeadModesPad] = {};
+        // The slaps also radiate straight from where they land: a point force F on a film whose
+        // waves are slower than sound radiates W = rho F^2 / (2 pi c m''^2) (Cremer & Heckl, the
+        // infinite plate below coincidence: flat in frequency), |p| = rho F / (2 sqrt2 pi m'' r) at
+        // r. Valid above ka ~ 1, where the head is no longer small (below it, the modes above carry
+        // it); the contact (tens of us) rolls it off by ~10 kHz.
+        {
+            const double F = slap * kStrandKg * mSampleRate * mSampleRate;   // N (react: m/sample per sample)
+            const double hp = F - mPfX;  mPfX = F;
+            mPfH = mPfHa * (mPfH + hp);                              // one-pole high-pass at ka = 1
+            mPfL += mPfLa * (mPfH - mPfL);                           // one-pole low-pass at ~10 kHz
+        }
         for (int k = 0; k < kStrands; ++k) {
             const float rk = react[k];
             const float* pt = mPhiT[k];
@@ -199,7 +216,7 @@ public:
             coil += acc * mCoilRad[i];
         }
         for (int k = 0; k < kStrands; ++k) mHit[k] = 0.0f;
-        return (float)(coil + headOut);
+        return (float)(coil + headOut + kPointRad * mPfL);
     }
 
 private:
@@ -348,6 +365,8 @@ private:
     static constexpr double kStrandLength = 0.30;
     static constexpr double kC = 343.0, kRhoC = 1.2 * 343.0, kListenR = 1.0;
     float    mKick[kHeadModes] = {};
+    static constexpr double kPointRad = 1.2 / (2.0 * 1.41421356 * M_PI * kResoSigma * kListenR);   // Pa per N
+    double   mPfX = 0.0, mPfH = 0.0, mPfL = 0.0, mPfHa = 1.0, mPfLa = 1.0;
     double   mMu[kStrands] = {};   // strand mass over the head's local modal mass at it
     double   mHeadF = 0.0, mHeadT60 = 0.0, mHeadTilt = 0.0;
     int      mNHead = 0;

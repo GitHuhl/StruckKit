@@ -1,0 +1,115 @@
+//! The port against the C++: tests/golden/*.bin are the C++ modules' outputs for the inputs
+//! below (written by tests/golden/gen.cpp; regenerate there when the C++ changes).
+
+use std::f64::consts::PI;
+use struckkit_dsp::*;
+
+fn golden(name: &str) -> Vec<f64> {
+    let b = std::fs::read(format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// Equal within `rel` of the larger, or within `abs`.
+fn close(a: f64, b: f64, rel: f64, abs: f64) -> bool {
+    (a - b).abs() <= abs.max(rel * a.abs().max(b.abs()))
+}
+
+fn check(name: &str, got: &[f64], want: &[f64], rel: f64, abs: f64) {
+    assert_eq!(got.len(), want.len(), "{name}: length");
+    let mut worst = (0usize, 0.0f64);
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let e = (g - w).abs();
+        if e > worst.1 {
+            worst = (i, e);
+        }
+        assert!(close(*g, *w, rel, abs), "{name}[{i}]: rust {g} vs c++ {w}");
+    }
+    eprintln!("{name}: {} values, worst |diff| {:.3e} at {}", got.len(), worst.1, worst.0);
+}
+
+#[test]
+fn membrane_matches() {
+    let mut o = Vec::new();
+    for m in membrane::INDEX.iter() {
+        for rho in [0.0, 0.12, 0.5, 0.9] {
+            o.push(membrane::strike_weight(m, rho));
+        }
+    }
+    for wr in [0.8, 1.05, 1.4] {
+        for ak in [0.0, 0.16, 0.5] {
+            for c in membrane::couple_heads(wr, 1.0, ak) {
+                o.extend([c.ratio, c.b, c.s]);
+            }
+        }
+    }
+    check("membrane", &o, &golden("membrane.bin"), 1e-12, 1e-14);
+}
+
+#[test]
+fn radiation_matches() {
+    let mut o = Vec::new();
+    for al in [0.1, 0.27, 0.6, 0.995] {
+        for k in [1.0, 20.0, 90.0] {
+            let e = radiation::edge(al, k, 1.1, 0.1);
+            o.extend([e, radiation::cap(e, k * 0.18), radiation::combine(e, 0.3)]);
+        }
+    }
+    check("radiation", &o, &golden("radiation.bin"), 1e-12, 1e-15);
+}
+
+#[test]
+fn stick_contact_matches() {
+    let modes: Vec<_> = (0..30)
+        .map(|i| stick_contact::Mode {
+            w: 2.0 * PI * 200.0 * (1.0 + 0.7 * i as f64),
+            m: 0.02 * (1.0 + 0.1 * i as f64),
+            phi: (0.3 * i as f64).cos(),
+        })
+        .collect();
+    let tip = stick_contact::Tip { k: 5e8, p: 1.5, lambda: 0.2 };
+    let mut out = vec![0.0f32; 2048];
+    let (j, len) = stick_contact::impulse(0.04, 7.0, &tip, &modes, 48000.0, Some(&mut out), 1e-3, 2.0 * PI * 3000.0);
+    let mut o = vec![j, len as f64];
+    o.extend(out[..len].iter().map(|&x| x as f64));
+    o.push(stick_contact::power(&out[..len], 0.05));
+    check("stick", &o, &golden("stick.bin"), 1e-6, 1e-12);
+}
+
+#[test]
+fn hat_air_matches() {
+    let mut h = hat_air::HatAir::default();
+    h.setup(48000.0, 14.0);
+    let mut o = Vec::new();
+    for b in 0..200 {
+        let t = b as f64 * 64.0 / 48000.0;
+        let g = 0.004 * (0.5 + 0.5 * (2.0 * PI * 3.0 * t).cos());
+        let mut gaps = [0.0; hat_air::POINTS];
+        for (j, x) in gaps.iter_mut().enumerate() {
+            *x = g * (1.0 + 0.1 * (j as f64 + t * 9.0).sin());
+        }
+        let mut out = [0.0f32; 64];
+        h.process(&gaps, g * 0.6, &mut out, 1.0);
+        o.extend(out.iter().map(|&x| x as f64));
+    }
+    let want = golden("hat_air.bin");
+    let peak = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    check("hat_air", &o, &want, 1e-5, 1e-6 * peak);
+}
+
+#[test]
+fn snare_wires_match() {
+    let mut o = Vec::new();
+    for tn in [0.0f32, 0.5, 1.0] {
+        let mut w = snare_wires::SnareWires::default();
+        w.set_sample_rate(48000.0);
+        w.set_tension(tn);
+        w.set_head(330.0, 0.4, 1.0);
+        w.reset();
+        for i in 0..9600 {
+            let h = 0.0005 * (2.0 * PI * 233.0 * i as f64 / 48000.0).sin() * (-(i as f64) / 4800.0).exp();
+            o.push(w.process(h) as f64);
+        }
+        o.push(if w.is_quiet() { 1.0 } else { 0.0 });
+    }
+    check("snare_wires", &o, &golden("snare_wires.bin"), 1e-5, 1e-7);
+}

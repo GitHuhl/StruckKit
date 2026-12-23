@@ -1877,12 +1877,51 @@ fn shell_setup(p: &Params, d: Drum, cc: &CymbalGeom, pedal_live: bool) -> shell_
     c
 }
 
+/// The cymbal setups the kit can need, each with its own tables (with the pedal live, the three
+/// hat drums share one).
+pub(crate) const CYMBAL_KINDS: usize = 8;
+const KIND_DRUM: [(Drum, bool); CYMBAL_KINDS] = [
+    (Drum::Crash1, false),
+    (Drum::Crash2, false),
+    (Drum::Ride, false),
+    (Drum::RideBell, false),
+    (Drum::HatOpen, false),
+    (Drum::HatHalf, false),
+    (Drum::HatClosed, false),
+    (Drum::HatOpen, true),
+];
+pub(crate) fn cymbal_kind(d: Drum, pedal_live: bool) -> usize {
+    match d {
+        Drum::Crash1 => 0,
+        Drum::Crash2 => 1,
+        Drum::Ride => 2,
+        Drum::RideBell => 3,
+        _ if pedal_live => 7,
+        Drum::HatOpen => 4,
+        Drum::HatHalf => 5,
+        _ => 6,
+    }
+}
+/// The shell config the knobs give for setup `kind`.
+pub(crate) fn cymbal_config(p: &Params, kind: usize) -> shell_cymbal::Config {
+    let (d, live) = KIND_DRUM[kind];
+    shell_setup(p, d, &cymbal_setup(p, d), live)
+}
+
 impl DrumVoice {
+    pub(crate) fn uses_tables(&self, t: &shell_cymbal::Prepared) -> bool {
+        t.same_tables(&self.shell)
+    }
+    pub(crate) fn release_cymbal(&mut self) {
+        self.shell.release();
+        self.playing = self.playing && !is_cymbal(self.drum);
+    }
+
     fn strike_cymbal(&mut self, p: &Params, sh: &Shared) {
         let c = cymbal_setup(p, self.drum);
         let contact = c.soft_sec + (c.hard_sec - c.soft_sec) * self.vel_amp as f64;
         let sc = shell_setup(p, self.drum, &c, sh.pedal_seen);
-        self.shell.configure(&sc);
+        self.shell.configure_prepared(&sc, &sh.cymbals[cymbal_kind(self.drum, sh.pedal_seen)]);
         if is_hi_hat(self.drum) && sh.pedal_seen {
             if self.shell.is_quiet(SHELL_QUIET_PA) {
                 if !self.foot_chick {
@@ -1903,7 +1942,7 @@ impl DrumVoice {
     fn render_cymbal(&mut self, p: &Params, sh: &mut Shared, level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
         let c = cymbal_setup(p, self.drum);
         let sc = shell_setup(p, self.drum, &c, sh.pedal_seen);
-        self.shell.configure(&sc);
+        self.shell.configure_prepared(&sc, &sh.cymbals[cymbal_kind(self.drum, sh.pedal_seen)]);
         let count = out_l.len();
         if is_hi_hat(self.drum) && sh.pedal_seen {
             let target = sh.pedal_target;
@@ -2056,10 +2095,6 @@ impl DrumVoice {
         }
         if self.playing || self.drum != Drum::None {
             sh.add_source(super::shared::couple_source_of(self.drum), out_l, out_r, if level > 0.0 { 1.0 / level } else { 0.0 });
-        }
-        if sh.rendered_block != sh.block {
-            sh.rendered_block = sh.block;
-            sh.render_coupling(p, self.sample_rate, level, out_l, out_r);
         }
     }
 }

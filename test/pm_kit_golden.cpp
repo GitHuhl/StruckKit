@@ -1,4 +1,5 @@
-// Golden output for the Rust port's kit parity tests: the real VoiceManager (the plugin's settings:
+// Golden output for the Rust port's opt-in C++ comparison (rust/struckkit-dsp/tests/cpp_golden,
+// tests/cpp_kit_parity.rs): the real VoiceManager (the plugin's settings:
 // 16 voices, quietest steal) playing scripted hits; each scenario is written as interleaved f32 LE
 // (L, R) to <dir>/kit_<name>.bin.
 #include "VoiceManager.hpp"

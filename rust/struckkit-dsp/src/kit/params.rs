@@ -121,3 +121,7 @@ impl Params {
         PARAM_INFO.iter().position(|i| i.0 == key).map(|i| self.v[i])
     }
 }
+
+/// The cymbals' geometry: their modes are tables built ahead of time, so a change to one of these
+/// takes effect at the next `Instrument::prepare` (see the kit's notes on real time).
+pub const CYMBAL_GEOMETRY_KEYS: [&str; 8] = ["crashSize", "crashSize2", "crashThin", "crashDecay", "crashStroke", "hatSize", "hatThin", "hatSizzle"];

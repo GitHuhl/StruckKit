@@ -9,5 +9,6 @@ pub mod modal_bank;
 pub mod plate;
 mod plate_table;
 pub mod radiation;
+pub mod shell_cymbal;
 pub mod snare_wires;
 pub mod stick_contact;

@@ -113,3 +113,69 @@ fn snare_wires_match() {
     }
     check("snare_wires", &o, &golden("snare_wires.bin"), 1e-5, 1e-7);
 }
+
+#[test]
+fn modal_bank_matches() {
+    use modal_bank::{ModalBank, ModalMode};
+    let modes: Vec<ModalMode> = (0..20)
+        .map(|i| {
+            let f = i as f32;
+            ModalMode { ratio: 1.0 + 0.83 * f + 0.05 * f * f, amp: 1.0 / (1.0 + f), damp: 1.0 - 0.02 * f }
+        })
+        .collect();
+    let mut b = ModalBank::default();
+    b.set_sample_rate(48000.0);
+    b.set_material(&modes);
+    b.set_mode_count(20);
+    b.set_fundamental(180.0);
+    b.set_decay_t60(0.8);
+    b.set_damp_tilt(0.7);
+    b.set_brightness(0.2);
+    b.set_spread(0.6);
+    b.set_strike_position(0.3);
+    b.set_damp_bell_amount(1.0);
+    let mut ex = [0.0f32; 256];
+    ex[0] = 1.0;
+    ex[1] = 0.5;
+    let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+    let mut o = Vec::new();
+    for blk in 0..40 {
+        if blk == 10 {
+            b.set_fundamental(200.0);
+            b.set_decay_t60(0.5);
+        }
+        b.process_block(if blk == 0 { Some(&ex) } else { None }, &mut l, &mut r);
+        for i in 0..256 {
+            o.push(l[i] as f64);
+            o.push(r[i] as f64);
+        }
+    }
+    o.push(if b.is_silent(1e-5) { 1.0 } else { 0.0 });
+    check("modal_bank", &o, &golden("modal_bank.bin"), 1e-5, 1e-9);
+}
+
+#[test]
+fn plate_matches() {
+    let mut o = Vec::new();
+    for m in [0, 1, 3, 12] {
+        for x in [0.0, 0.7, 5.3, 31.0, 80.0] {
+            o.push(plate::bessel_j(m, x));
+            o.push(plate::bessel_i(m, x * 0.3));
+        }
+    }
+    for k in (0..plate::PLATE_MODE_COUNT).step_by(7) {
+        for r in [0.0, 0.3, 0.88, 0.999] {
+            o.push(plate::table_shape(&plate::PLATE_MODES[k], r));
+        }
+    }
+    for m in [0, 2, 9, 30] {
+        for n in [0, 5, 14] {
+            let lam = plate::wkb_lambda(m, n);
+            o.push(lam);
+            for r in [0.2, 0.6, 0.95] {
+                o.push(plate::wkb_shape(m, lam, r));
+            }
+        }
+    }
+    check("plate", &o, &golden("plate.bin"), 1e-12, 1e-15);
+}

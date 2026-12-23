@@ -5,6 +5,9 @@
 
 pub mod hat_air;
 pub mod membrane;
+pub mod modal_bank;
+pub mod plate;
+mod plate_table;
 pub mod radiation;
 pub mod snare_wires;
 pub mod stick_contact;

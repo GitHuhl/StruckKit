@@ -9,6 +9,8 @@
 #include "StickContact.hpp"
 #include "HatAir.hpp"
 #include "SnareWires.hpp"
+#include "ModalBank.hpp"
+#include "PlateModes.hpp"
 
 static void put(const char* name, const std::vector<double>& v) {
     FILE* f = std::fopen(name, "wb");
@@ -72,5 +74,32 @@ int main() {
         o.push_back(w.isQuiet() ? 1.0 : 0.0);
     }
     put("snare_wires.bin", o); o.clear();
+    // modal bank: 20 modes, struck, retuned while ringing, spread, bell damping
+    {
+        static ModalMode modes[20];
+        for (int i = 0; i < 20; ++i) modes[i] = { 1.0f + 0.83f * i + 0.05f * i * i, 1.0f / (1.0f + i), 1.0f - 0.02f * i };
+        ModalMaterial mat = { modes, 20, "test" };
+        ModalBank b; b.setSampleRate(48000.0); b.setMaterial(mat); b.setModeCount(20);
+        b.setFundamental(180.0f); b.setDecayT60(0.8f); b.setDampTilt(0.7f); b.setBrightness(0.2f);
+        b.setSpread(0.6f); b.setStrikePosition(0.3f); b.setDampBellAmount(1.0f);
+        float ex[256] = {}, l[256], r[256];
+        ex[0] = 1.0f; ex[1] = 0.5f;
+        for (int blk = 0; blk < 40; ++blk) {
+            if (blk == 10) { b.setFundamental(200.0f); b.setDecayT60(0.5f); }
+            b.processBlock(blk == 0 ? ex : nullptr, l, r, 256);
+            for (int i = 0; i < 256; ++i) { o.push_back(l[i]); o.push_back(r[i]); }
+        }
+        o.push_back(b.isSilent(1e-5f) ? 1.0 : 0.0);
+    }
+    put("modal_bank.bin", o); o.clear();
+    // plate: Bessel functions, table and WKB shapes
+    for (int m : { 0, 1, 3, 12 }) for (double x : { 0.0, 0.7, 5.3, 31.0, 80.0 }) { o.push_back(Plate::besselJ(m, x)); o.push_back(Plate::besselI(m, x * 0.3)); }
+    for (int k = 0; k < kPlateModeCount; k += 7) for (double r : { 0.0, 0.3, 0.88, 0.999 }) o.push_back(Plate::tableShape(kPlateModes[k], r));
+    for (int m : { 0, 2, 9, 30 }) for (int n : { 0, 5, 14 }) {
+        const double lam = Plate::wkbLambda(m, n);
+        o.push_back(lam);
+        for (double r : { 0.2, 0.6, 0.95 }) o.push_back(Plate::wkbShape(m, lam, r));
+    }
+    put("plate.bin", o); o.clear();
     return 0;
 }

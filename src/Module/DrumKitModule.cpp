@@ -290,6 +290,17 @@ struct DrumKitState {
     // beaterLen > 0 it replaces the Hann burst, and its spectrum shapes the residual.
     static constexpr int kBeaterMax = 4096;
     float         beaterF[kBeaterMax] = {};
+    // what the patch under the face passes on to the rest of the head (same units as beaterF): the
+    // patch's own inertia is its own source (beaterPatch), so the head's modes are credited with this
+    float         beaterFc[kBeaterMax] = {};
+    // Each m = 0 mode's energy (J) when the beater has left: the (0,1) pair, then (0,2), (0,3) ...
+    // The stretching that throws the beater back is the head's own force, not a drive: what the
+    // head keeps is what the simulation leaves in it, not the linear response to the contact force.
+    static constexpr int kBeaterModesMax = 200;
+    double        beaterModeE[kBeaterModesMax] = {};
+    int           beaterModes = 0;
+    int           beaterSimOf[64] = {};       // a table mode with m >= 1: its index in beaterModeE (or -1)
+    double        beaterJ     = 0.0;          // N s
     int           beaterLen   = 0;
     double        beaterArea  = 0.0;          // sum of the burst (the drive, as the Hann's area)
     float         beaterAir[kBeaterMax] = {}; // the air squeezed from under the face, radiated (output units)
@@ -585,7 +596,23 @@ static float headPressureGain(DrumKitState* st, const Membrane::CoupledMode pair
         double B2, X2;
         if (st->beaterLen > 0 && st->beaterArea > 0.0) {         // the kick: its burst is its beater's force
             B2 = StickContact::power(st->beaterF, st->beaterLen, w) / (st->beaterArea * st->beaterArea);
-            X2 = B2 * impulsePerArea * impulsePerArea;
+            // the head is driven by what the patch passes on, not the face's force on the patch
+            X2 = StickContact::power(st->beaterFc, st->beaterLen, w) / (st->beaterArea * st->beaterArea)
+               * impulsePerArea * impulsePerArea;
+            // an m = 0 mode the beater simulation carried: the linear impulse that leaves it the
+            // energy the simulation left it, E = (phi b X)^2 / 2M (per unit of the burst's area)
+            int sim = -1;
+            if (i < 2) sim = i;
+            else if (mi.m == 0) sim = mi.n;   // (0,2) -> 2, after the pair's two
+            else sim = st->beaterSimOf[k];
+            if (sim >= 0 && sim < st->beaterModes && st->beaterJ > 0.0) {
+                const double I0 = (mi.m == 0) ? 2.0 * std::sqrt(M_PI) / mi.j : 0.0;
+                const double M = g.sigma * a * a + 8.0 / 3.0 * kRhoAir * a * a * a * I0 * I0 / M_PI;
+                const double sh = phi * ((i < 2) ? pair[i].b : 1.0);
+                const double Xe = (std::fabs(sh) > 1e-9) ? std::sqrt(2.0 * M * st->beaterModeE[sim]) / std::fabs(sh) : 0.0;
+                const double perArea = Xe * impulsePerArea / st->beaterJ;
+                X2 = perArea * perArea;
+            }
         } else {
             const double hg = hannContactGain(f, (double)st->strikeLen / st->sampleRate);
             B2 = hg * hg;
@@ -653,7 +680,8 @@ static float headPressureGain(DrumKitState* st, const Membrane::CoupledMode pair
                 double B2, X2;
                 if (st->beaterLen > 0 && st->beaterArea > 0.0) {
                     B2 = StickContact::power(st->beaterF, st->beaterLen, w) / (st->beaterArea * st->beaterArea);
-                    X2 = B2 * impulsePerArea * impulsePerArea;
+                    X2 = StickContact::power(st->beaterFc, st->beaterLen, w) / (st->beaterArea * st->beaterArea)
+                       * impulsePerArea * impulsePerArea;
                 } else {
                     const double hg = hannContactGain(f, (double)st->strikeLen / st->sampleRate);
                     B2 = hg * hg;
@@ -1397,7 +1425,8 @@ static void simulateBeater(DrumKitState* st, Module* module) {
     // shaves the start (checked: 6 kHz changes the result by < 1 dB anywhere)
     struct HM { double w, m, phi, g; };   // g: the mode's slope energy, int |grad phi|^2 / (pi a^2)
     static constexpr int kHM = 128;
-    HM hm[kHM + 1];
+    HM hm[kHM + 1 + kMembraneIndexCount];
+    for (int k = 0; k < kMembraneIndexCount; ++k) st->beaterSimOf[k] = -1;
     double kJ0[kHM];
     int nModes = 0;
     for (int n = 0; n < kHM; ++n) {
@@ -1425,6 +1454,21 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             hm[nm++] = { 2.0 * M_PI * spec.f0 * kJ0[n] / kJ0[0], M, phi, kJ0[n] * kJ0[n] * J1sq / (a * a) };
         }
     }
+    // and the m >= 1 modes the off-centre stroke drives (their cos twins, phi = J_m(j rho)): they
+    // stiffen with the stretch as the rest do, so they give back to the beater too
+    const int nm0 = nm;
+    for (int k = 1; k < kMembraneIndexCount && nm < kHM + 1 + kMembraneIndexCount; ++k) {
+        const MembraneModeIndex& mi = kMembraneIndex[k];
+        if (mi.m == 0) continue;
+        const double f = spec.f0 * mi.j / kJ0[0];
+        if (f > kBeaterHeadTopHz) continue;
+        const double Jn = std::cyl_bessel_j(mi.m + 1, mi.j);
+        const double M = headMass * Jn * Jn / 2.0;   // int (J_m cos m theta)^2 = pi a^2 J_{m+1}^2 / 2
+        const double phi = std::cyl_bessel_j(mi.m, mi.j * kKickStrikeRho);
+        st->beaterSimOf[k] = nm;
+        hm[nm++] = { 2.0 * M_PI * f, M, phi, mi.j * mi.j * Jn * Jn / (2.0 * a * a) };
+    }
+    (void)nm0;
 
     // the face, felt -> hard plastic
     const double hard = (double)st->kickBeater;
@@ -1468,8 +1512,8 @@ static void simulateBeater(DrumKitState* st, Module* module) {
         const double u = airQ / slit;
         airP = 0.5 * 1.2 * u * u;
     }
-    double x[kHM + 1] = {}, xv[kHM + 1] = {};
-    double acc = 0.0, area = 0.0, prevD = 0.0;
+    double x[kHM + 1 + kMembraneIndexCount] = {}, xv[kHM + 1 + kMembraneIndexCount] = {};
+    double acc = 0.0, accC = 0.0, area = 0.0, prevD = 0.0;
     int out = 0, sub = 0;
     bool touched = false;
     while (out < DrumKitState::kBeaterMax) {
@@ -1499,6 +1543,7 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             x[k]  += xv[k] * dt;
         }
         acc += F;
+        accC += Fc;
         // the air: V = trapped volume + face area x gap; Q through the ring (Bernoulli), implicit
         {
             const double gap = std::max(0.0, z - y);
@@ -1530,17 +1575,23 @@ static void simulateBeater(DrumKitState* st, Module* module) {
             st->beaterAir[out]   = (float)(airAcc / os * kAirRadiation);
             st->beaterPatch[out] = (float)(patchAcc / os * kAirRadiation);
             airAcc = patchAcc = 0.0;
+            st->beaterFc[out] = (float)(accC / os);
             st->beaterF[out++] = (float)(acc / os);
             area += acc / os;
-            acc = 0.0; sub = 0;
+            acc = accC = 0.0; sub = 0;
             // the beater has left the head (and a few ms more for the inrush to settle)
             if (touched && d <= 0.0 && v < 0.0 && z - y > 0.003) break;
         }
     }
+    // what each mode is left with (at rest tension: the stretch has relaxed)
+    st->beaterModes = std::min(nm, DrumKitState::kBeaterModesMax);
+    for (int k = 0; k < st->beaterModes; ++k)
+        st->beaterModeE[k] = 0.5 * hm[k].m * (xv[k] * xv[k] + hm[k].w * hm[k].w * x[k] * x[k]);
     // to the burst's units: the impulse against a full felt stroke's, as the Hann burst's area was
     const double J = area / sr;   // N s
+    st->beaterJ = J;
     const double scale = (area > 0.0) ? (J / kBeaterRefImpulse) / area : 0.0;
-    for (int i = 0; i < out; ++i) st->beaterF[i] = (float)(st->beaterF[i] * scale);
+    for (int i = 0; i < out; ++i) { st->beaterF[i] = (float)(st->beaterF[i] * scale); st->beaterFc[i] = (float)(st->beaterFc[i] * scale); }
     st->beaterLen  = std::max(1, out);
     st->beaterArea = area * scale;
     st->beaterHfLo = -1.0;

@@ -5,6 +5,7 @@
 use super::params::{Param, Params};
 use super::voice::*;
 use crate::membrane::{self, CoupledMode};
+use crate::shell_cymbal::Prepared;
 use crate::snare_wires::SnareWires;
 use std::f64::consts::PI;
 
@@ -15,7 +16,7 @@ pub(crate) const SRC_SNARE: usize = 1;
 pub(crate) const SRC_TOM: usize = 2;
 pub(crate) const SRC_OTHER: usize = 5;
 const SOURCES: usize = 6;
-const RECEIVERS: usize = 5;
+pub(crate) const RECEIVERS: usize = 5;
 const COUPLE_AIR: f32 = 1.0;
 const COUPLE_KICK_MOUNT: f32 = 1.6;
 const COUPLE_CYMBALS: f32 = 0.3;
@@ -50,6 +51,8 @@ struct Receiver {
 }
 
 pub struct Shared {
+    /// every cymbal setup's tables, built by `prepare` (never on the audio thread)
+    pub(crate) cymbals: Vec<Prepared>,
     generations: [u64; MAX_CHOKE_GROUPS],
     bus: Vec<Vec<f32>>,
     write_head: usize,
@@ -57,7 +60,7 @@ pub struct Shared {
     frames: usize,
     delay: usize,
     pub(crate) block: u64,
-    pub(crate) rendered_block: u64,
+    pub(crate) couple_out: Vec<Vec<f32>>,
     rx: [Receiver; RECEIVERS],
     wires: SnareWires,
     pub(crate) sample_rate: f64,
@@ -77,6 +80,7 @@ pub struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Shared {
+            cymbals: Vec::new(),
             generations: [0; MAX_CHOKE_GROUPS],
             bus: vec![vec![0.0; RING]; SOURCES],
             write_head: 0,
@@ -84,7 +88,7 @@ impl Default for Shared {
             frames: 0,
             delay: 0,
             block: 0,
-            rendered_block: 0,
+            couple_out: vec![vec![0.0; MAX_BLOCK]; RECEIVERS],
             rx: [Receiver::default(); RECEIVERS],
             wires: SnareWires::default(),
             sample_rate: 0.0,
@@ -104,6 +108,24 @@ impl Default for Shared {
 }
 
 impl Shared {
+    /// The cymbal setups whose tables no longer match the knobs (or the rate).
+    pub(crate) fn stale_cymbals(&self, p: &Params, sr: f64) -> bool {
+        self.cymbals.len() != CYMBAL_KINDS || (0..CYMBAL_KINDS).any(|k| !self.cymbals[k].matches(&cymbal_config(p, k), sr))
+    }
+    /// Build the tables of every setup that needs them (allocates: not real time).
+    pub(crate) fn prepare_cymbals(&mut self, p: &Params, sr: f64) {
+        if self.cymbals.len() != CYMBAL_KINDS {
+            self.cymbals = (0..CYMBAL_KINDS).map(|k| Prepared::build(&cymbal_config(p, k), sr)).collect();
+            return;
+        }
+        for k in 0..CYMBAL_KINDS {
+            let c = cymbal_config(p, k);
+            if !self.cymbals[k].matches(&c, sr) {
+                self.cymbals[k] = Prepared::build(&c, sr);
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         self.generations = [0; MAX_CHOKE_GROUPS];
         for b in self.bus.iter_mut() {
@@ -111,7 +133,6 @@ impl Shared {
         }
         self.rx = [Receiver::default(); RECEIVERS];
         self.wires.reset();
-        self.rendered_block = self.block;
     }
 
     pub(crate) fn trigger_choke(&mut self, group: u32) -> u64 {
@@ -223,9 +244,11 @@ impl Shared {
         }
     }
 
-    /// The resting drums for this block, added to out (the first voice to run in a block calls it).
-    pub(crate) fn render_coupling(&mut self, p: &Params, voice_sr: f64, level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
-        let count = out_l.len().min(self.frames);
+    /// The resting drums for this block, each into its own `couple_out` (mono): a bit set in the
+    /// result for each one rendered (0 snare with its wires, 1-3 the low, mid and high toms, 4 kick).
+    pub(crate) fn render_coupling(&mut self, p: &Params, voice_sr: f64, level: f32, n: usize) -> u8 {
+        let count = n.min(self.frames);
+        let mut mask = 0u8;
         if self.wires_rate != voice_sr {
             self.sample_rate = voice_sr;
             self.wires_rate = voice_sr;
@@ -234,7 +257,7 @@ impl Shared {
         }
         let sympathy = p.get(Param::Sympathy);
         if !(sympathy > 0.0) {
-            return;
+            return 0;
         }
         let mut peak = [0.0f32; SOURCES];
         for q in 0..SOURCES {
@@ -271,7 +294,7 @@ impl Shared {
             any |= live[r];
         }
         if !any {
-            return;
+            return 0;
         }
         self.tune_receivers(p);
         let wires_lv = map_lin(p.get(Param::SnareWires), 0.0, 1.0) as f32;
@@ -291,7 +314,9 @@ impl Shared {
                 }
             }
             let mut reso_peak = 0.0f32;
+            mask |= 1 << r;
             let rx = &mut self.rx[r];
+            let out = &mut self.couple_out[r];
             for i in 0..count {
                 let f = self.drive_buf[i] as f64;
                 let (mut vel, mut rs) = (0.0f64, 0.0f64);
@@ -302,9 +327,7 @@ impl Shared {
                     rx.x0[m] = rx.x1[m];
                     rx.x1[m] = xn;
                 }
-                let o = (vel * out_g) as f32;
-                out_l[i] += o;
-                out_r[i] += o;
+                out[i] = (vel * out_g) as f32;
                 self.reso_buf[i] = (rs * COUPLE_WIRE_DRIVE) as f32;
                 reso_peak = reso_peak.max(self.reso_buf[i].abs());
             }
@@ -313,11 +336,11 @@ impl Shared {
                 let wg = wires_lv * PA_TO_OUT as f32 * level;
                 for i in 0..count {
                     let w = self.wires.process(self.reso_buf[i] as f64 * COUPLE_WIRE_METERS) * wg;
-                    out_l[i] += w;
-                    out_r[i] += w;
+                    self.couple_out[0][i] += w;
                 }
             }
         }
+        mask
     }
 }
 

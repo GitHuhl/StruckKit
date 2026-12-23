@@ -4,8 +4,10 @@ description = "StruckKit: a physically modelled acoustic drum kit (DSP only)"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/GitHuhl/StruckKit"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
 
 [dependencies]
-
-[profile.dev]
-opt-level = 3

@@ -548,6 +548,12 @@ struct Entry {
     t: Arc<Tables>,
 }
 
+/// No tables: one shared copy, never freed (so a voice letting go of it frees nothing).
+fn empty_tables() -> Arc<Tables> {
+    static E: OnceLock<Arc<Tables>> = OnceLock::new();
+    E.get_or_init(|| Arc::new(Tables::empty())).clone()
+}
+
 fn cache() -> &'static Mutex<Vec<Entry>> {
     static C: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(Vec::new()))
@@ -574,6 +580,35 @@ fn acquire(c: &Config, sr: f64) -> Arc<Tables> {
         g.remove(0);
     }
     t
+}
+
+/// One cymbal setup's tables, built ahead of time (allocates and may lock: never on the audio
+/// thread). [`ShellCymbal::configure_prepared`] then switches to them without either.
+#[derive(Clone)]
+pub struct Prepared {
+    key: Config,
+    sr: f64,
+    t: Arc<Tables>,
+}
+
+fn table_key(c: &Config) -> Config {
+    let mut key = c.clone();
+    key.tip_mass = 0.0;
+    key.max_stick_speed = 0.0;
+    key
+}
+
+impl Prepared {
+    pub fn build(c: &Config, sr: f64) -> Prepared {
+        Prepared { key: table_key(c), sr, t: acquire(c, sr) }
+    }
+    /// The tables are the ones `c` at `sr` needs.
+    pub fn matches(&self, c: &Config, sr: f64) -> bool {
+        self.sr == sr && self.key == table_key(c)
+    }
+    pub(crate) fn same_tables(&self, s: &ShellCymbal) -> bool {
+        Arc::ptr_eq(&self.t, &s.t)
+    }
 }
 
 pub struct ShellCymbal {
@@ -616,7 +651,7 @@ impl Default for ShellCymbal {
             sample_rate: 48000.0,
             config: Config::default(),
             configured: false,
-            t: Arc::new(Tables::empty()),
+            t: empty_tables(),
             x1: vec![0.0; MAX_MODES],
             x0: vec![0.0; MAX_MODES],
             pu: vec![0.0; MAX_MODES],
@@ -680,6 +715,19 @@ impl FlushDenormals {
     }
 }
 
+/// The modes as lanes of 8 (their arrays are padded to a multiple of 8): indexing lanes, not
+/// modes, leaves one bounds check per 8 modes, so the loops vectorise.
+#[inline(always)]
+fn lanes(x: &[f32]) -> &[[f32; 8]] {
+    // SAFETY: [f32; 8] has f32's alignment and no padding; the length is rounded down.
+    unsafe { std::slice::from_raw_parts(x.as_ptr() as *const [f32; 8], x.len() / 8) }
+}
+#[inline(always)]
+fn lanes_mut(x: &mut [f32]) -> &mut [[f32; 8]] {
+    // SAFETY: as `lanes`, and the borrow is unique.
+    unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr() as *mut [f32; 8], x.len() / 8) }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn step_modes(
@@ -687,21 +735,24 @@ fn step_modes(
     o_l: &[f32], o_r: &[f32], x1: &mut [f32], x0: &mut [f32], acc_ol: &mut [f32; 8], acc_or: &mut [f32; 8], acc_l: &mut [f32; 8], acc_p: &mut [f32; 8],
 ) {
     let (s, e) = (range.start, range.end);
-    let (a1, a2, cc, sk, ak, bk, o_l, o_r) = (&a1[s..e], &a2[s..e], &cc[s..e], &sk[s..e], &ak[s..e], &bk[s..e], &o_l[s..e], &o_r[s..e]);
-    let (x1, x0) = (&mut x1[s..e], &mut x0[s..e]);
-    for i in (0..e - s).step_by(8) {
+    let m = (e - s) / 8;
+    let (a1, a2, cc, sk) = (&lanes(&a1[s..e])[..m], &lanes(&a2[s..e])[..m], &lanes(&cc[s..e])[..m], &lanes(&sk[s..e])[..m]);
+    let (ak, bk, o_l, o_r) = (&lanes(&ak[s..e])[..m], &lanes(&bk[s..e])[..m], &lanes(&o_l[s..e])[..m], &lanes(&o_r[s..e])[..m]);
+    let (x1, x0) = (&mut lanes_mut(&mut x1[s..e])[..m], &mut lanes_mut(&mut x0[s..e])[..m]);
+    for i in 0..m {
+        let (a1, a2, cc, sk, ak, bk, o_l, o_r) = (&a1[i], &a2[i], &cc[i], &sk[i], &ak[i], &bk[i], &o_l[i], &o_r[i]);
+        let (x1, x0) = (&mut x1[i], &mut x0[i]);
         for l in 0..8 {
-            let k = i + l;
-            let x = x1[k];
-            let f = fs * sk[k] + k_a * ak[k] + k_b * bk[k] * x;
-            let xn = a1[k] * x + a2[k] * x0[k] + cc[k] * f;
-            x0[k] = x;
-            x1[k] = xn;
+            let x = x1[l];
+            let f = fs * sk[l] + k_a * ak[l] + k_b * bk[l] * x;
+            let xn = a1[l] * x + a2[l] * x0[l] + cc[l] * f;
+            x0[l] = x;
+            x1[l] = xn;
             let v = xn - x;
-            acc_ol[l] += v * o_l[k];
-            acc_or[l] += v * o_r[k];
-            acc_l[l] += ak[k] * xn;
-            acc_p[l] += bk[k] * xn * xn;
+            acc_ol[l] += v * o_l[l];
+            acc_or[l] += v * o_r[l];
+            acc_l[l] += ak[l] * xn;
+            acc_p[l] += bk[l] * xn * xn;
         }
     }
 }
@@ -725,6 +776,30 @@ impl ShellCymbal {
         self.config = c.clone();
         self.configured = true;
         self.rebuild();
+    }
+
+    /// Real time (no lock, no allocation): play with `p`'s tables, and `c`'s stick (its tip mass
+    /// and speed). Where `c`'s geometry differs from `p`'s, `p`'s is used. As [`Self::configure`],
+    /// a change resets the motion. `p` must outlive its use here: the caller keeps it, so dropping
+    /// the old tables never frees them on this thread.
+    pub fn configure_prepared(&mut self, c: &Config, p: &Prepared) {
+        let mut cfg = p.key.clone();
+        cfg.tip_mass = c.tip_mass;
+        cfg.max_stick_speed = c.max_stick_speed;
+        if self.configured && cfg == self.config && Arc::ptr_eq(&self.t, &p.t) {
+            return;
+        }
+        self.config = cfg;
+        self.configured = true;
+        self.t = p.t.clone();
+        self.reset();
+    }
+
+    /// Let go of the tables (not real time: may free them).
+    pub fn release(&mut self) {
+        self.configured = false;
+        self.t = empty_tables();
+        self.reset();
     }
 
     fn rebuild(&mut self) {
@@ -1090,15 +1165,20 @@ impl ShellCymbal {
                     self.sav_on = true;
                 }
                 let (mut acc_d, mut acc_g) = ([0.0f32; 8], [0.0f32; 8]);
-                for i in (0..nn).step_by(8) {
+                let m = nn / 8;
+                let (la1, la2, lcc, lsk, lak, lbk) = (&lanes(a1)[..m], &lanes(a2)[..m], &lanes(cc)[..m], &lanes(sk)[..m], &lanes(ak)[..m], &lanes(bk)[..m]);
+                let (lo_l, lo_r) = (&lanes(o_l)[..m], &lanes(o_r)[..m]);
+                let (lx1, lx0) = (&mut lanes_mut(x1)[..m], &mut lanes_mut(x0)[..m]);
+                for i in 0..m {
+                    let (a1, a2, cc, sk, ak, bk) = (&la1[i], &la2[i], &lcc[i], &lsk[i], &lak[i], &lbk[i]);
+                    let (x1, x0) = (&lx1[i], &mut lx0[i]);
                     for l in 0..8 {
-                        let k = i + l;
-                        let x = x1[k];
-                        let g = ak[k] + 2.0 * bk[k] * x;
-                        let xf = a1[k] * x + a2[k] * x0[k] + cc[k] * (fs * sk[k] + k_l * ak[k]);
-                        acc_d[l] += cc[k] * g * g;
-                        acc_g[l] += g * (xf - x0[k]);
-                        x0[k] = xf;
+                        let x = x1[l];
+                        let g = ak[l] + 2.0 * bk[l] * x;
+                        let xf = a1[l] * x + a2[l] * x0[l] + cc[l] * (fs * sk[l] + k_l * ak[l]);
+                        acc_d[l] += cc[l] * g * g;
+                        acc_g[l] += g * (xf - x0[l]);
+                        x0[l] = xf;
                     }
                 }
                 let (mut d, mut gsum) = (0.0f32, 0.0f32);
@@ -1109,39 +1189,49 @@ impl ShellCymbal {
                 let em = self.sav_e;
                 let z = (-(c_c as f64) * (2.0 * em + 0.5 * gsum as f64) / (1.0 + 0.5 * c_c as f64 * d as f64)) as f32;
                 self.sav_e = em + 0.5 * (gsum as f64 + z as f64 * d as f64);
-                for i in (0..nn).step_by(8) {
+                for i in 0..m {
+                    let (cc, ak, bk, o_l, o_r) = (&lcc[i], &lak[i], &lbk[i], &lo_l[i], &lo_r[i]);
+                    let (x1, x0) = (&mut lx1[i], &mut lx0[i]);
                     for l in 0..8 {
-                        let k = i + l;
-                        let x = x1[k];
-                        let g = ak[k] + 2.0 * bk[k] * x;
-                        let xn = x0[k] + z * cc[k] * g;
-                        x0[k] = x;
-                        x1[k] = xn;
+                        let x = x1[l];
+                        let g = ak[l] + 2.0 * bk[l] * x;
+                        let xn = x0[l] + z * cc[l] * g;
+                        x0[l] = x;
+                        x1[l] = xn;
                         let v = xn - x;
-                        acc_ol[l] += v * o_l[k];
-                        acc_or[l] += v * o_r[k];
-                        acc_l[l] += ak[k] * xn;
-                        acc_p[l] += bk[k] * xn * xn;
+                        acc_ol[l] += v * o_l[l];
+                        acc_or[l] += v * o_r[l];
+                        acc_l[l] += ak[l] * xn;
+                        acc_p[l] += bk[l] * xn * xn;
                     }
                 }
                 self.strong_samples += 1;
             } else if HAT {
                 // the contact modes, with the rim heights at every contact point in the same pass
-                for i in (0..nc).step_by(8) {
-                    for l in 0..8 {
-                        let k = i + l;
-                        let x = x1[k];
-                        let f = fs * sk[k] + k_a * ak[k] + k_b * bk[k] * x;
-                        let xn = a1[k] * x + a2[k] * x0[k] + cc[k] * f;
-                        x0[k] = x;
-                        x1[k] = xn;
-                        let v = xn - x;
-                        acc_ol[l] += v * o_l[k];
-                        acc_or[l] += v * o_r[k];
-                        acc_l[l] += ak[k] * xn;
-                        acc_p[l] += bk[k] * xn * xn;
-                        for j in 0..CONTACTS {
-                            acc_w[j][l] += t.rim[j][k] * xn;
+                let m = nc / 8;
+                let (la1, la2, lcc, lsk, lak, lbk) = (&lanes(a1)[..m], &lanes(a2)[..m], &lanes(cc)[..m], &lanes(sk)[..m], &lanes(ak)[..m], &lanes(bk)[..m]);
+                let (lo_l, lo_r) = (&lanes(o_l)[..m], &lanes(o_r)[..m]);
+                let rim: [&[[f32; 8]]; CONTACTS] = std::array::from_fn(|j| &lanes(&t.rim[j])[..m]);
+                {
+                    let (lx1, lx0) = (&mut lanes_mut(x1)[..m], &mut lanes_mut(x0)[..m]);
+                    for i in 0..m {
+                        let (a1, a2, cc, sk, ak, bk, o_l, o_r) = (&la1[i], &la2[i], &lcc[i], &lsk[i], &lak[i], &lbk[i], &lo_l[i], &lo_r[i]);
+                        let (x1, x0) = (&mut lx1[i], &mut lx0[i]);
+                        let rw: [&[f32; 8]; CONTACTS] = std::array::from_fn(|j| &rim[j][i]);
+                        for l in 0..8 {
+                            let x = x1[l];
+                            let f = fs * sk[l] + k_a * ak[l] + k_b * bk[l] * x;
+                            let xn = a1[l] * x + a2[l] * x0[l] + cc[l] * f;
+                            x0[l] = x;
+                            x1[l] = xn;
+                            let v = xn - x;
+                            acc_ol[l] += v * o_l[l];
+                            acc_or[l] += v * o_r[l];
+                            acc_l[l] += ak[l] * xn;
+                            acc_p[l] += bk[l] * xn * xn;
+                            for j in 0..CONTACTS {
+                                acc_w[j][l] += rw[j][l] * xn;
+                            }
                         }
                     }
                 }

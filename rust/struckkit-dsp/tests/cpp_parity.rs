@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use struckkit_dsp::*;
 
 fn golden(name: &str) -> Vec<f64> {
-    let b = std::fs::read(format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let b = std::fs::read(format!("{}/tests/cpp_golden/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
@@ -28,6 +28,7 @@ fn check(name: &str, got: &[f64], want: &[f64], rel: f64, abs: f64) {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn membrane_matches() {
     let mut o = Vec::new();
     for m in membrane::INDEX.iter() {
@@ -46,6 +47,7 @@ fn membrane_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn radiation_matches() {
     let mut o = Vec::new();
     for al in [0.1, 0.27, 0.6, 0.995] {
@@ -58,6 +60,7 @@ fn radiation_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn stick_contact_matches() {
     let modes: Vec<_> = (0..30)
         .map(|i| stick_contact::Mode {
@@ -76,6 +79,7 @@ fn stick_contact_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn hat_air_matches() {
     let mut h = hat_air::HatAir::default();
     h.setup(48000.0, 14.0);
@@ -97,6 +101,7 @@ fn hat_air_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn snare_wires_match() {
     let mut o = Vec::new();
     for tn in [0.0f32, 0.5, 1.0] {
@@ -115,6 +120,7 @@ fn snare_wires_match() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn modal_bank_matches() {
     use modal_bank::{ModalBank, ModalMode};
     let modes: Vec<ModalMode> = (0..20)
@@ -155,6 +161,7 @@ fn modal_bank_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn plate_matches() {
     let mut o = Vec::new();
     for m in [0, 1, 3, 12] {
@@ -181,6 +188,7 @@ fn plate_matches() {
 }
 
 #[test]
+#[ignore = "compares with the C++ build: cargo test --release -- --ignored"]
 fn shell_cymbal_matches() {
     use shell_cymbal::{Config, ShellCymbal};
     let want = golden("shell_cymbal.bin");

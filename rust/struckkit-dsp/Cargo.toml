@@ -1,0 +1,11 @@
+[package]
+name = "struckkit-dsp"
+description = "StruckKit: a physically modelled acoustic drum kit (DSP only)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+
+[profile.dev]
+opt-level = 3

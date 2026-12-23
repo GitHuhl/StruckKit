@@ -49,6 +49,39 @@ pub fn bessel_j(m: i32, x: f64) -> f64 {
     sum
 }
 
+/// J_m(x) accurate at any x (as std::cyl_bessel_j, to ~1e-14): Miller's backward recurrence,
+/// normalised by J0 + 2 (J2 + J4 + ...) = 1. [`bessel_j`] is the power series MembraneModes.hpp
+/// uses, which cancels catastrophically past x ~ 10 (its terms grow as e^x).
+pub fn cyl_bessel_j(m: i32, x: f64) -> f64 {
+    let sign = if x < 0.0 && m % 2 == 1 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let top = m.max(x as i32) as f64;
+    let mut n = (top + 60.0 + (200.0 * top).sqrt()) as i32;
+    n += n & 1;
+    let (mut jp, mut j) = (0.0f64, 1e-300f64);
+    let (mut sum, mut ans) = (0.0f64, 0.0f64);
+    let mut k = n;
+    while k > 0 {
+        let jm = 2.0 * k as f64 / x * j - jp;
+        jp = j;
+        j = jm;
+        if j.abs() > 1e250 {
+            j *= 1e-250;
+            jp *= 1e-250;
+            ans *= 1e-250;
+            sum *= 1e-250;
+        }
+        k -= 1;
+        if k % 2 == 0 && k > 0 {
+            sum += j;
+        }
+        if k == m {
+            ans = j;
+        }
+    }
+    sign * ans / (2.0 * sum + j)
+}
+
 /// A mode's shape at radius rho (0..1), mass-normalised over the unit disc.
 pub fn strike_weight(mode: &ModeIndex, rho: f64) -> f64 {
     let shape = bessel_j(mode.m, mode.j * rho);

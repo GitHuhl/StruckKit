@@ -2292,6 +2292,7 @@ struct DrumKitShared : ChokeGroupState {
     float    bus[kCoupleSources][kRing] = {};
     uint32_t writeHead = 0, blockStart = 0, frames = 0, delay = 0;
     uint64_t block = 0, renderedBlock = 0;
+    double   wiresRate = 0.0;   // the rate the shared wires were set to (a note-on sets sampleRate first)
 
     // A resting drum: its (0,1) pair, batter-driven, observed at the batter (radiation) and at
     // the resonant head (the snare's wires).
@@ -2445,8 +2446,8 @@ static void tuneReceivers(DrumKitShared* ks, Module* module) {
 // block calls this; see the section comment).
 static void renderCoupling(DrumKitShared* ks, Module* module, float level, float* outL, float* outR, uint32_t count) {
     count = std::min(count, ks->frames);
-    if (ks->sampleRate <= 0.0) {
-        ks->sampleRate = module->mSampleRate;
+    if (ks->wiresRate != module->mSampleRate) {
+        ks->sampleRate = ks->wiresRate = module->mSampleRate;
         ks->wires.setSampleRate(ks->sampleRate);
         ks->wires.reset();
     }

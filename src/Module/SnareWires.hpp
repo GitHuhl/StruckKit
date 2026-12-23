@@ -17,7 +17,8 @@
 //      strand chatters along its length many times per head cycle: the buzz's density.
 //    - A landing is a momentum-conserving inelastic contact between that piece of strand and the
 //      head's local mass. It rings the head's higher modes, it radiates as a point force on the
-//      film (Cremer & Heckl), and it rings the strand's own coil modes.
+//      film (Cremer & Heckl). The coils' own ringing is left out: a 2 mm cylinder radiates as a
+//      dipole, (pi^2/4)(ka)^3, which put it ~30 dB under the slaps when it was modelled.
 //
 //  What falls out, without scripting any of it: the rattle is locked to the head's vibration; it
 //  grows with how hard the drum is hit; and it stops on its own once the head's motion decays.
@@ -30,8 +31,8 @@
 //  sound is pressure at 1 m (Pa).
 //
 //  PROVENANCE: the contact mechanics and the radiation are physical. Estimates, marked: the number
-//  of strings modelled and their spreads, the strands' mass and size, the coil mode table and
-//  contact time, the snare-side film, and the tension -> (fw, bed depth) mapping.
+//  of strings modelled and their spreads, the strands' mass and size, the snare-side film, the
+//  landings' restitution, and the tension -> (fw, bed depth) mapping.
 //
 
 #ifndef SnareWires_hpp
@@ -52,7 +53,6 @@ public:
         mSampleRate = sr;
         mPfHa = std::exp(-2.0 * M_PI * (kC / (2.0 * M_PI * kHeadRadius)) / sr);
         mPfLa = 1.0 - std::exp(-2.0 * M_PI * 10000.0 / sr);
-        updateFilters();
         updatePreload();
         updateHead();
     }
@@ -77,19 +77,15 @@ public:
 
     void reset() {
         for (int k = 0; k < kHeadModes; ++k) mX1[k] = mX0[k] = 0.0f;
-        for (int k = 0; k < kN; ++k) { mPos[k] = 0.0; mVel[k] = 0.0; mIn[k] = 1; }
+        for (int k = 0; k < kN; ++k) { mPosPad[k + 1] = 0.0f; mVel[k] = 0.0f; mIn[k] = 1.0f; }
         mHeadPrev = 0.0;
         mPfX = mPfH = mPfL = 0.0;
-        for (int i = 0; i < kCoilModes; ++i)
-            for (int s = 0; s < kStrings; ++s) mY1[i][s] = mY2[i][s] = 0.0f;
-        for (int s = 0; s < kStrings; ++s) mHit[s] = 0.0f;
+        for (int k = 0; k < kN; ++k) mHmPrev[k] = 0.0f;
     }
 
-    // Is the rattle over? (coil modes in m/s, head modes in m)
-    bool isQuiet(double coilThreshold = 1.0e-5, double headThreshold = 1.0e-10) const {
-        for (int k = 0; k < kN; ++k) if (!mIn[k]) return false;
-        for (int i = 0; i < kCoilModes; ++i)
-            for (int s = 0; s < kStrings; ++s) if (std::fabs(mY1[i][s]) >= coilThreshold) return false;
+    // Is the rattle over? (head modes in m)
+    bool isQuiet(double headThreshold = 1.0e-10) const {
+        for (int k = 0; k < kN; ++k) if (mIn[k] == 0.0f) return false;
         for (int k = 0; k < mNHead; ++k) if (std::fabs(mX1[k]) >= headThreshold) return false;
         if (std::fabs(mPfL) > 1.0e-6 || std::fabs(mPfH) > 1.0e-6) return false;
         return true;
@@ -103,72 +99,72 @@ public:
         // The head's higher modes at each point (displacement and velocity this sample).
         alignas(32) float hm[kN] = {}, hmv[kN] = {};
         for (int q = 0; q < mNHead; ++q) {
-            const float x = mX1[q], v = mX1[q] - mX0[q];
-            const float* ph = mPhi[q];
-            for (int k = 0; k < kN; ++k) { hm[k] += ph[k] * x; hmv[k] += ph[k] * v; }
+            const float x = mX1[q];
+            const float* __restrict ph = mPhi[q];
+            float* __restrict a = hm;
+            for (int k = 0; k < kN; ++k) a[k] += ph[k] * x;
         }
+        // (the velocity: this sample's shape less the last one's, which was the same sum over x0)
+        for (int k = 0; k < kN; ++k) { hmv[k] = hm[k] - mHmPrev[k]; mHmPrev[k] = hm[k]; }
 
-        // The strings: each point pulled by its neighbours (tension), the beds at -p (semi-implicit
-        // Euler, per-sample units, neighbours from the last sample).
-        double prev[kN];
-        for (int k = 0; k < kN; ++k) prev[k] = mPos[k];
-        alignas(32) float react[kN] = {};
-        double slap = 0.0;
-        for (int s = 0; s < kStrings; ++s) {
-            const double K = mK[s], d = mDamp, bed = -mPreload[s];
-            // the load the beds put on the head, spread along the strand: the head dents under the
-            // wires (its rest shape follows them), so every piece presses on it, not just the ends
-            const double a0 = 2.0 * K * mPreload[s] / kPoints;
-            float hitS = 0.0f;
-            for (int j = 0; j < kPoints; ++j) {
-                const int k = s * kPoints + j;
-                const double l = (j == 0) ? bed : prev[k - 1];
-                const double r = (j == kPoints - 1) ? bed : prev[k + 1];
-                mVel[k] += K * (l + r - 2.0 * prev[k]) - a0 - d * mVel[k];
-                mPos[k] += mVel[k];
-
-                const double h  = head * mReach[k] + hm[k];
-                const double hv = headVel * mReach[k] + hmv[k];
-                if (mPos[k] <= h + 1.0e-12) {   // (within a picometre: one resting with no net force on it)
-                    // the steady load (the beds' pull on the end points, the spread load on all),
-                    // which the head's rest shape holds
-                    const double sv = mVel[k] + a0 + ((j == 0 || j == kPoints - 1) ? K * mPreload[s] : 0.0);
-                    if (!mIn[k]) {
-                        const double closing = (hv - sv) * mSampleRate;
-                        if (closing > 0.0) hitS += (float)closing;   // m/s
-                    }
-                    // inelastic, momentum-conserving: the piece and the head's local mass end at a
-                    // common speed (the (0,1) pair, driven by the whole drum, does not feel it)
-                    const double vc = hv + (sv - hv) * mMu[k] / (1.0 + mMu[k]);
-                    react[k] = (float)(vc - sv);
-                    if (!mIn[k]) slap += vc - sv;
-                    mPos[k] = h;
-                    mVel[k] = vc;
-                    mIn[k] = 1;
-                } else {
-                    mIn[k] = 0;
-                }
-            }
-            mHit[s] += hitS * (float)(1.0 / kPoints);   // a piece of 1/kPoints of the strand
+        // The strings: each piece pulled by its neighbours (tension), the beds at -p and the spread
+        // load a0, semi-implicit Euler in per-sample units, neighbours from the last sample. Then
+        // the contacts, branch-free: a piece at or inside the head is put on it, the two ending at
+        // a common speed (inelastic, momentum-conserving against the head's local mass; the (0,1)
+        // pair, driven by the whole drum, does not feel it). (float rows of kN: it vectorises)
+        alignas(32) float lft[kN], rgt[kN];
+        const float* pos = mPosPad + 1;   // (padded one either side, so the row has no branches)
+        float* __restrict P = mPosPad + 1;
+        float* __restrict V = mVel;
+        float* __restrict I = mIn;
+        for (int k = 0; k < kN; ++k) {
+            lft[k] = mEndL[k] * mBed[k] + (1.0f - mEndL[k]) * pos[k - 1];
+            rgt[k] = mEndR[k] * mBed[k] + (1.0f - mEndR[k]) * pos[k + 1];
         }
+        const float hd = (float)head, hdv = (float)headVel, dmp = (float)mDamp;
+        alignas(32) float react[kN], slapK[kN];
+        for (int k = 0; k < kN; ++k) {
+            float v = V[k] + mKp[k] * (lft[k] + rgt[k] - 2.0f * P[k]) - mA0[k] - dmp * V[k];
+            float x = P[k] + v;
+            const float h  = hd * mReach[k] + hm[k];
+            const float hv = hdv * mReach[k] + hmv[k];
+            const float in = (x <= h + 1.0e-10f) ? 1.0f : 0.0f;   // (within 0.1 nm: resting, no net force)
+            const float land = in * (1.0f - I[k]);
+            // the steady load (beds and spread), which the head's rest shape holds, left out
+            const float sv = v + mSteady[k];
+            const float vc = hv + (sv - hv) * mMuF[k];
+            // a landing bounces (restitution e: the strand leaves at e of the closing speed, the
+            // head's share of the impulse grows to match); a piece already resting just rides
+            const float e  = land * kRestitution;
+            const float rk = in * (1.0f + e) * (vc - sv);
+            react[k]  = rk;
+            slapK[k]  = land * rk;
+            P[k] = x + in * (h - x);
+            V[k] = v + in * (vc - v) + e * (vc - sv);
+            I[k] = in;
+        }
+        float slap = 0.0f;
+        for (int k = 0; k < kN; ++k) slap += slapK[k];
 
         // The slaps radiate straight from where they land: a point force F on a film whose waves
         // are slower than sound, |p| = rho F / (2 sqrt2 pi m'' r) (Cremer & Heckl, the infinite
         // plate below coincidence), above ka ~ 1, rolled off by the contact (~10 kHz).
         {
-            const double F = slap * kPointKg * mSampleRate * mSampleRate;   // N
+            const double F = (double)slap * kPointKg * mSampleRate * mSampleRate;   // N
             const double hp = F - mPfX;  mPfX = F;
             mPfH = mPfHa * (mPfH + hp);
             mPfL += mPfLa * (mPfH - mPfL);
+            if (std::fabs(mPfH) < 1.0e-15 && std::fabs(mPfL) < 1.0e-15) mPfH = mPfL = 0.0;   // no denormals
         }
 
         // The reactions on the head's higher modes, and what those modes radiate.
         alignas(32) float fq[kHeadModesPad] = {};
-        for (int k = 0; k < kN; ++k) {
-            const float rk = react[k];
-            if (rk == 0.0f) continue;
-            const float* pt = mPhiT[k];
-            for (int q = 0; q < kHeadModesPad; ++q) fq[q] += pt[q] * rk;
+        for (int q = 0; q < mNHead; ++q) {
+            const float* ph = mPhi[q];
+            float acc[8] = {};
+            for (int k = 0; k < kN; k += 8)
+                for (int l = 0; l < 8; ++l) acc[l] += ph[k + l] * react[k + l];
+            fq[q] = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
         }
         double headOut = 0.0;
         for (int q = 0; q < mNHead; ++q) {
@@ -179,62 +175,10 @@ public:
             mX1[q] = xn;
         }
 
-        // Each string's coil modes: rung by its landings, damped while it lies on the head.
-        float coil = 0.0f;
-        alignas(32) float onHead[kStrings];
-        for (int s = 0; s < kStrings; ++s) {
-            int c = 0;
-            for (int j = 0; j < kPoints; ++j) c += mIn[s * kPoints + j];
-            onHead[s] = (float)c * (1.0f / kPoints);
-        }
-        for (int i = 0; i < kCoilModes; ++i) {
-            float* __restrict y1 = mY1[i]; float* __restrict y2 = mY2[i];
-            const float* a1f = mA1f[i]; const float* a2f = mA2f[i]; const float* a1c = mA1c[i]; const float* a2c = mA2c[i];
-            const float* bi = mBi[i];
-            float acc = 0.0f;
-            for (int s = 0; s < kStrings; ++s) {
-                const float c  = onHead[s];
-                const float a1 = a1f[s] + c * (a1c[s] - a1f[s]);
-                const float a2 = a2f[s] + c * (a2c[s] - a2f[s]);
-                float y = bi[s] * mHit[s] + a1 * y1[s] - a2 * y2[s];
-                if (std::fabs(y) < 1.0e-20f) y = 0.0f;
-                y2[s] = y1[s];
-                y1[s] = y;
-                acc += mSign[s] * y;
-            }
-            coil += acc * mCoilRad[i];
-        }
-        for (int s = 0; s < kStrings; ++s) mHit[s] = 0.0f;
-        return (float)(coil + headOut + kPointRad * mPfL);
+        return (float)(headOut + kPointRad * mPfL);
     }
 
 private:
-    void updateFilters() {
-        for (int i = 0; i < kCoilModes; ++i)
-            for (int s = 0; s < kStrings; ++s) {
-                const double f  = std::fmin(kCoilHz[i] * kTuneSpread[(s + 5 * i) % kStrings], 0.45 * mSampleRate);
-                const double w  = 2.0 * M_PI * f / mSampleRate;
-                const double rf = std::exp(-6.9078 / (kCoilT60[i] * mSampleRate));
-                const double rc = std::exp(-6.9078 / (kCoilT60[i] * kOnHeadT60 * mSampleRate));
-                mA1f[i][s] = (float)(2.0 * rf * std::cos(w)); mA2f[i][s] = (float)(rf * rf);
-                mA1c[i][s] = (float)(2.0 * rc * std::cos(w)); mA2c[i][s] = (float)(rc * rc);
-                const double x = f * kContactSec;   // Hann pulse spectrum, 1 at DC
-                const double hann = (x < 1e-6) ? 1.0
-                    : std::fabs(std::sin(M_PI * x) / (M_PI * x * (1.0 - x * x + 1e-9)));
-                mBi[i][s] = (float)(std::sin(w) * kCoilGain[i] / coilNorm() * hann);
-            }
-        // a thin cylinder, a dipole across it, sigma = (pi^2/4)(ka)^3 (capped at 1), over its
-        // surface 2 pi a L; |p| at 1 m (sphere average) per m/s. Each string stands for
-        // kStrandsPer strands, ringing independently: sqrt(kStrandsPer).
-        for (int i = 0; i < kCoilModes; ++i) {
-            const double ka = 2.0 * M_PI * kCoilHz[i] / kC * kCoilRadius;
-            const double sig = std::fmin(1.0, 0.25 * M_PI * M_PI * ka * ka * ka);
-            const double S = 2.0 * M_PI * kCoilRadius * kStrandLength;
-            mCoilRad[i] = (float)(kRhoC * std::sqrt(sig * S / (4.0 * M_PI)) / kListenR * std::sqrt(kStrandsPer));
-        }
-        for (int s = 0; s < kStrings; ++s) mSign[s] = (s & 1) ? -1.0f : 1.0f;
-    }
-
     // Estimates: the strainer's tension sets the strings' fundamental and how deep the beds press
     // them in together. A chain of kPoints with fixed ends has its lowest mode at
     // 2 sqrt(K) sin(pi / 2(kPoints+1)) (per sample): K from fw.
@@ -250,6 +194,18 @@ private:
         }
         // a coiled strand in air, lightly damped: T60 ~ 0.15 s
         mDamp = 2.0 * 6.9078 / (0.15 * mSampleRate);
+        for (int k = 0; k < kN; ++k) {
+            const int st = k / kPoints, j = k % kPoints;
+            const bool end = (j == 0 || j == kPoints - 1);
+            mKp[k]  = (float)mK[st];
+            // the beds' load spread along the strand (the head dents under the wires, so every
+            // piece presses on it, not only the ends)
+            mA0[k]  = (float)(2.0 * mK[st] * mPreload[st] / kPoints);
+            mBed[k] = (float)(-mPreload[st]);
+            mEndL[k] = (j == 0) ? 1.0f : 0.0f;
+            mEndR[k] = (j == kPoints - 1) ? 1.0f : 0.0f;
+            mSteady[k] = mA0[k] + (end ? (float)(mK[st] * mPreload[st]) : 0.0f);
+        }
     }
 
     // Estimates: the strings' tensions differ by about +-20% and their bed depths by +-30%.
@@ -320,6 +276,7 @@ private:
             double s2 = 0.0;
             for (int q = 0; q < mNHead; ++q) s2 += (double)mPhi[q][k] * mPhi[q][k];
             mMu[k] = kMassRatio * s2;
+            mMuF[k] = (float)(mMu[k] / (1.0 + mMu[k]));
         }
     }
 
@@ -333,34 +290,21 @@ private:
     static constexpr double kStrandsPer   = 20.0 / kStrings;
     static constexpr double kPointKg      = kStrandKg * kStrandsPer / kPoints;
     static constexpr double kMassRatio    = kPointKg / (kResoSigma * kHeadRadius * kHeadRadius);
-    static constexpr double kCoilRadius   = 0.001;
     static constexpr double kStrandLength = 0.30;
     static constexpr double kSetWidth     = 0.07;
     static constexpr double kC = 343.0, kRhoC = 1.2 * 343.0, kListenR = 1.0;
+    static constexpr float  kRestitution  = 0.3f;    // steel coil on a Mylar film (estimate)
     static constexpr double kPointRad = 1.2 / (2.0 * 1.41421356 * M_PI * kResoSigma * kListenR);   // Pa per N
-
-    // Estimates: the coiled strands' own ringing. Inharmonic (a helix under tension is a stiff,
-    // dispersive spring), bright, and short.
-    static constexpr int    kCoilModes = 10;
-    static constexpr double kCoilHz[kCoilModes]   = { 2350.0, 3170.0, 4480.0, 5730.0, 7390.0, 9610.0,
-                                                      11200.0, 12900.0, 14600.0, 16500.0 };
-    static constexpr double kCoilT60[kCoilModes]  = { 0.090, 0.075, 0.060, 0.050, 0.040, 0.030,
-                                                      0.026, 0.023, 0.020, 0.018 };
-    static constexpr double kCoilGain[kCoilModes] = { 1.00, 0.95, 0.95, 0.90, 0.90, 0.85,
-                                                      0.85, 0.80, 0.75, 0.70 };
-    static double coilNorm() {
-        double e = 0.0;
-        for (int i = 0; i < kCoilModes; ++i) e += kCoilGain[i] * kCoilGain[i];
-        return std::sqrt(e);
-    }
-    static constexpr double kContactSec = 6.0e-5;  // steel on a plastic film (Hertz, estimate)
-    static constexpr double kOnHeadT60  = 0.3;     // a string lying on the head: its ring times this
 
     double   mSampleRate = 48000.0;
     float    mTension    = -1.0f;   // forces the first setTension through
     double   mK[kStrings] = {}, mPreload[kStrings] = {}, mDamp = 0.0;
-    double   mPos[kN] = {}, mVel[kN] = {}, mReach[kN] = {}, mMu[kN] = {};
-    uint8_t  mIn[kN] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    alignas(32) float mPosPad[kN + 2] = {};   // the pieces' positions, a spare either side
+    alignas(32) float mEndL[kN] = {}, mEndR[kN] = {};
+    alignas(32) float mVel[kN] = {}, mReach[kN] = {}, mMuF[kN] = {};
+    alignas(32) float mKp[kN] = {}, mA0[kN] = {}, mBed[kN] = {}, mSteady[kN] = {};
+    double   mMu[kN] = {};
+    alignas(32) float mIn[kN] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
                          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     double   mHeadPrev = 0.0;
     double   mPfX = 0.0, mPfH = 0.0, mPfL = 0.0, mPfHa = 1.0, mPfLa = 1.0;
@@ -370,12 +314,7 @@ private:
     alignas(32) float mPhi[kHeadModes][kN] = {};
     alignas(32) float mPhiT[kN][kHeadModesPad] = {};
     float    mX1[kHeadModes] = {}, mX0[kHeadModes] = {};
-    float    mCoilRad[kCoilModes] = {};
-    alignas(32) float mA1f[kCoilModes][kStrings] = {}, mA2f[kCoilModes][kStrings] = {};
-    alignas(32) float mA1c[kCoilModes][kStrings] = {}, mA2c[kCoilModes][kStrings] = {};
-    alignas(32) float mBi[kCoilModes][kStrings] = {};
-    alignas(32) float mY1[kCoilModes][kStrings] = {}, mY2[kCoilModes][kStrings] = {};
-    alignas(32) float mHit[kStrings] = {}, mSign[kStrings] = {};
+    alignas(32) float mHmPrev[kN] = {};
 };
 
 #endif /* SnareWires_hpp */

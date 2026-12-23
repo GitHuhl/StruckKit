@@ -465,6 +465,8 @@ add_executable(pm-cymbal-compare test/pm_cymbal_compare.cpp)
 target_link_libraries(pm-cymbal-compare PRIVATE pm_framework)
 add_executable(pm-drumkit-render test/pm_drumkit_render.cpp)
 target_link_libraries(pm-drumkit-render PRIVATE pm_framework)
+add_executable(pm-kit-golden test/pm_kit_golden.cpp)
+target_link_libraries(pm-kit-golden PRIVATE pm_framework)
 add_executable(pm-kit-perf test/pm_kit_perf.cpp)
 target_link_libraries(pm-kit-perf PRIVATE pm_framework)
 

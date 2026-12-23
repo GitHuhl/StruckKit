@@ -11,6 +11,7 @@
 #include "SnareWires.hpp"
 #include "ModalBank.hpp"
 #include "PlateModes.hpp"
+#include "ShellCymbal.hpp"
 
 static void put(const char* name, const std::vector<double>& v) {
     FILE* f = std::fopen(name, "wb");
@@ -101,5 +102,26 @@ int main() {
         for (double r : { 0.2, 0.6, 0.95 }) o.push_back(Plate::wkbShape(m, lam, r));
     }
     put("plate.bin", o); o.clear();
+    // shell cymbal: a crash hit hard, a ride, a half-open hat (rim contacts), a pressed hat
+    for (int cs = 0; cs < 4; ++cs) {
+        ShellCymbal::Config c;
+        float vel = 1.0f;
+        if (cs == 0) { c.diameterInch = 16.0; c.thicknessMm = 0.6; }
+        if (cs == 1) { c.diameterInch = 21.0; c.thicknessMm = 1.3; c.strikeRadius = 0.6; c.maxFreq = 12000.0; vel = 0.6f; }
+        if (cs == 2) { c.diameterInch = 14.0; c.thicknessMm = 1.0; c.hat = true; c.hatGapMm = 0.4; c.maxFreq = 12000.0; }
+        if (cs == 3) { c.diameterInch = 14.0; c.thicknessMm = 1.0; c.hat = true; c.hatPressN = 40.0; c.maxFreq = 12000.0; vel = 0.7f; }
+        ShellCymbal sc; sc.setSampleRate(48000.0); sc.configure(c); sc.reset();
+        if (cs == 2) sc.settle();
+        sc.strike(vel, 0.0008);
+        float l[128], r[128];
+        for (int b = 0; b < 150; ++b) {
+            if (cs == 2 && b == 60) sc.setHatGap(0.1);
+            sc.process(l, r, 128);
+            for (int i = 0; i < 128; ++i) { o.push_back(l[i]); o.push_back(r[i]); }
+        }
+        o.push_back(sc.modeCount()); o.push_back(sc.topFrequency()); o.push_back((double)sc.impacts());
+        if (cs == 2) { double g[8]; sc.rimGaps(g); for (double x : g) o.push_back(x); o.push_back(sc.cavityGap()); }
+    }
+    put("shell_cymbal.bin", o); o.clear();
     return 0;
 }

@@ -179,3 +179,74 @@ fn plate_matches() {
     }
     check("plate", &o, &golden("plate.bin"), 1e-12, 1e-15);
 }
+
+#[test]
+fn shell_cymbal_matches() {
+    use shell_cymbal::{Config, ShellCymbal};
+    let want = golden("shell_cymbal.bin");
+    let mut at = 0;
+    for cs in 0..4 {
+        let mut c = Config::default();
+        let mut vel = 1.0f32;
+        match cs {
+            0 => {
+                c.diameter_inch = 16.0;
+                c.thickness_mm = 0.6;
+            }
+            1 => {
+                c.diameter_inch = 21.0;
+                c.thickness_mm = 1.3;
+                c.strike_radius = 0.6;
+                c.max_freq = 12000.0;
+                vel = 0.6;
+            }
+            2 => {
+                c.diameter_inch = 14.0;
+                c.thickness_mm = 1.0;
+                c.hat = true;
+                c.hat_gap_mm = 0.4;
+                c.max_freq = 12000.0;
+            }
+            _ => {
+                c.diameter_inch = 14.0;
+                c.thickness_mm = 1.0;
+                c.hat = true;
+                c.hat_press_n = 40.0;
+                c.max_freq = 12000.0;
+                vel = 0.7;
+            }
+        }
+        let mut sc = ShellCymbal::default();
+        sc.set_sample_rate(48000.0);
+        sc.configure(&c);
+        sc.reset();
+        if cs == 2 {
+            sc.settle();
+        }
+        sc.strike(vel, 0.0008);
+        let mut o = Vec::new();
+        let (mut l, mut r) = ([0.0f32; 128], [0.0f32; 128]);
+        for b in 0..150 {
+            if cs == 2 && b == 60 {
+                sc.set_hat_gap(0.1);
+            }
+            sc.process(&mut l, &mut r);
+            for i in 0..128 {
+                o.push(l[i] as f64);
+                o.push(r[i] as f64);
+            }
+        }
+        o.extend([sc.mode_count() as f64, sc.top_frequency(), sc.impacts() as f64]);
+        if cs == 2 {
+            let mut g = [0.0; 8];
+            sc.rim_gaps(&mut g);
+            o.extend(g);
+            o.push(sc.cavity_gap());
+        }
+        let w = &want[at..at + o.len()];
+        at += o.len();
+        let peak = w.iter().take(300 * 128).fold(0.0f64, |m, x| m.max(x.abs()));
+        check(&format!("shell_cymbal case {cs}"), &o, w, 1e-4, 1e-5 * peak);
+    }
+    assert_eq!(at, want.len());
+}

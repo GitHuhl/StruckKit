@@ -47,11 +47,10 @@ plugin/               DistrhoPluginInfo.h (DPF's UI flags; its plugin-identity m
                         StruckKitParams.h (the param table shared by DSP and UI)
 src/plugin.cpp        the CLAP plugin: entry, params, state, MIDI → VoiceManager, voice-info
 src/plugin_gui.h      the C seam between plugin.cpp and the GUI shell
-src/UI/               the plugin GUI (reusable NanoVG widgets + the panel)
-                        Knob, Slider, Toggle, Dropdown, PopupMenu, TabBar, GroupBox, TitleText,
-                        Logo; PresetKeys / PresetDump (preset menu + dev-only JSON dumper);
+src/UI/               the plugin GUI, built from uw-ui's widgets (external/uw-ui)
+                        PresetKeys / PresetDump (preset menu + dev-only JSON dumper);
                         StruckKitUI.cpp — the kit map + one knob panel per drum family, and
-                        the CLAP gui extension (BackingScale_mac.mm: live Retina scale)
+                        the CLAP gui extension (uw-ui's BackingScale_mac.mm: live Retina scale)
 src/Common/           shim + MIDI + params + utilities
                         pm_compat.h (Apple→portable), pm_midi.* (decoded UMP over uw::ump +
                         MIDI-1 decode), pm_params.h / pm_param_data.* / pm_addresses.h,
@@ -72,6 +71,7 @@ Resources/            font + logo, embedded into the binary at build time
 test/                 in-process self-tests (see TESTING.md)
 dpf/                  DISTRHO Plugin Framework (submodule, + nested pugl) — the GUI layer only
 external/clap         the CLAP SDK headers (submodule, 1.2.9)
+external/uw-ui        the editor's shared widgets (submodule; its README has the knob settings)
 external/uw-core      uw-core (submodule): uw::ump, the UMP layer shared with StageHand and the
                         other plugins; built UMP-only (UW_CORE_UMP_ONLY)
 ```

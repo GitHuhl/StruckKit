@@ -5,6 +5,11 @@ All notable changes to StruckKit. Versions follow the git tags; the format is
 
 ## [Unreleased]
 
+### Changed
+
+- The editor's knobs are flat: a solid cap with a pointer, and a ring in the panel's colour that
+  shows the value.
+
 ## [0.9.5] - 2026-12-24
 
 ### Fixed

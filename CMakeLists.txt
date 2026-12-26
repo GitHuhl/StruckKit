@@ -217,10 +217,11 @@ add_dependencies(struckkit_core generate_presets generate_resources)
 set_source_files_properties(src/UI/StruckKitUI.cpp "${DPF_ROOT_DIR}/distrho/src/DistrhoUI.cpp"
     PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-Wno-cpp>")
 dpf__add_plugin_specific_ui_sources(struckkit_core FALSE)   # macOS: DistrhoUI_macOS.mm
-if(APPLE)
-    # The live Retina scale of the host window (see the file's header comment).
-    target_sources(struckkit_core PRIVATE src/UI/BackingScale_mac.mm)
-endif()
+# uw-ui (git submodule): the editor's widgets, header-only. STRUCKKIT_UW_UI_DIR points at another clone.
+# Its README has the knobs' settings (UW_UI_KNOBS and so on); this uses the defaults.
+set(STRUCKKIT_UW_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/uw-ui" CACHE PATH "uw-ui source")
+add_subdirectory("${STRUCKKIT_UW_UI_DIR}" "${CMAKE_BINARY_DIR}/uw-ui" EXCLUDE_FROM_ALL)
+target_link_libraries(struckkit_core PRIVATE uw::ui)
 # Dev-only JSON patch dumper (keystroke → file); compiled out of release builds.
 if(STRUCKKIT_PRESET_DUMP)
     target_compile_definitions(struckkit_core PRIVATE STRUCKKIT_PRESET_DUMP=1)

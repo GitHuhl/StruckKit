@@ -110,7 +110,7 @@ The ride, ride bell, agogos and low wood block are only in the GM map, and the h
 - **Ctrl** while dragging or scrolling moves it ten times more finely (on the Mac that is Control, not Cmd).
 - **Shift-click** sets it back to its default.
 
-Each knob shows its value under it. All the drum knobs read **0.00 to 1.00**, the position of the knob in its range; the sections below give the real quantity each one sets. **Level** reads 0.00 to 2.00.
+Each knob shows its value under it, and its ring fills up to the value. All the drum knobs read **0.00 to 1.00**, the position of the knob in its range; the sections below give the real quantity each one sets. **Level** reads 0.00 to 2.00.
 
 **Menus** (Preset, Map, Voices): click to open, then click a choice; the current one is highlighted. Clicking elsewhere, pressing Escape, or switching to another window closes the menu.
 

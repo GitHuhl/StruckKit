@@ -30,18 +30,19 @@
 #include <string>
 #include <vector>
 
-#include "Dropdown.hpp"
+#include "uw/ui/BackingScale.hpp" // uw-ui: the shared widgets
+#include "uw/ui/Dropdown.hpp"
 #include "EmbeddedResources.hpp" // build-time codegen: Unlikelyware logo PNG + help page bytes
 #include "GeneratedPresets.h"     // build-time codegen from Presets/*.json (see tools/gen_presets.py)
-#include "GroupBox.hpp"
-#include "HeaderButton.hpp"
-#include "HelpButton.hpp"
+#include "uw/ui/GroupBox.hpp"
+#include "uw/ui/HeaderButton.hpp"
+#include "uw/ui/HelpButton.hpp"
 #include "uw/dgl/VersionText.hpp"  // uw-core: the version in the header
 #include "uw/dgl/HelpWindow.hpp"   // uw-core: the help page in its own window
-#include "Knob.hpp"
-#include "Logo.hpp"
+#include "uw/ui/Knob.hpp"
+#include "uw/ui/Logo.hpp"
 #include "OpenExternal.hpp"
-#include "PopupMenu.hpp"
+#include "uw/ui/PopupMenu.hpp"
 #include "PresetKeys.hpp"         // param -> preset-JSON key map, shared with the dumper
 #include "PresetDump.hpp"         // dev-only JSON patch dumper (no-op unless STRUCKKIT_PRESET_DUMP=1)
 #include "PresetFile.hpp"         // Save / Load: the patch as preset JSON
@@ -63,6 +64,7 @@ using DGL_NAMESPACE::HelpButton;
 using DGL_NAMESPACE::Knob;
 using DGL_NAMESPACE::Logo;
 using DGL_NAMESPACE::PopupMenu;
+using DGL_NAMESPACE::uiTheme;
 
 // Drum-family accent palette, reused for the panels, their knobs, and the KitMap keys.
 static inline Color colMaster() { return Color(150, 166, 182); }
@@ -288,6 +290,9 @@ public:
         for (uint32_t i = 0; i < kParamCount; ++i)
             fValues[i] = fPlugin != nullptr ? static_cast<float>(sk_param_value(fPlugin, i))
                                             : kParams[i].def;
+
+        uiTheme().panel       = Color(46, 24, 29);   // wine red
+        uiTheme().panelBorder = Color(84, 50, 58);
 
         fKitMap = std::make_unique<KitMap>(this);
         fKitMap->setKeyMap(static_cast<int>(fValues[kParamKeyMap] + 0.5f));
@@ -851,19 +856,15 @@ struct GuiState {
 #endif
 };
 
-#ifdef __APPLE__
-extern "C" double sk_gui_backing_scale(uintptr_t nsView);   // BackingScale_mac.mm
-#endif
-
 // Host units → UIExporter pixels. On macOS this is the backing scale of the window the editor is in
 // RIGHT NOW, deliberately not UIExporter::getScaleFactor(): DPF caches that once, possibly from the
 // wrong screen, and never updates it, while pugl maps mouse positions with the live value — see
-// BackingScale_mac.mm. On X11, CLAP sizes are already physical pixels, so there is nothing to convert
+// uw-ui's BackingScale_mac.mm. On X11, CLAP sizes are already physical pixels, so there is nothing to convert
 // (matching DPF's own CLAP wrapper, which scales on macOS only).
 double liveScale(const GuiState* gui)
 {
 #ifdef __APPLE__
-    return sk_gui_backing_scale(gui->parentWindow);
+    return uw_ui_backing_scale(gui->parentWindow);
 #else
     (void)gui;
     return 1.0;

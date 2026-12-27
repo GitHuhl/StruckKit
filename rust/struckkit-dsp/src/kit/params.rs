@@ -37,9 +37,10 @@ pub enum Param {
     HeadType,
     RimKey,
     KickMic,
+    ChinaSize,
 }
 
-pub const PARAM_COUNT: usize = 34;
+pub const PARAM_COUNT: usize = 35;
 
 /// (key, min, max, default), in Param order.
 pub const PARAM_INFO: [(&str, f32, f32, f32); PARAM_COUNT] = [
@@ -77,6 +78,7 @@ pub const PARAM_INFO: [(&str, f32, f32, f32); PARAM_COUNT] = [
     ("headType", 0.0, 1.0, 0.35),
     ("rimKey", 0.0, 2.0, 0.0),
     ("kickMic", 0.0, 1.0, 0.5),
+    ("chinaSize", 0.0, 1.0, 0.5),
 ];
 
 #[derive(Clone, Debug)]
@@ -124,4 +126,4 @@ impl Params {
 
 /// The cymbals' geometry: their modes are tables built ahead of time, so a change to one of these
 /// takes effect at the next `Instrument::prepare` (see the kit's notes on real time).
-pub const CYMBAL_GEOMETRY_KEYS: [&str; 8] = ["crashSize", "crashSize2", "crashThin", "crashDecay", "crashStroke", "hatSize", "hatThin", "hatSizzle"];
+pub const CYMBAL_GEOMETRY_KEYS: [&str; 9] = ["crashSize", "crashSize2", "crashThin", "crashDecay", "crashStroke", "chinaSize", "hatSize", "hatThin", "hatSizzle"];

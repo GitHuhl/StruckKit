@@ -47,6 +47,9 @@ fn render_does_not_allocate() {
         let key = 35 + (b % 47) as u8;
         ev.push(Event::NoteOn { offset: (b * 37 % n) as u32, key, velocity: 0.3 + 0.7 * ((b % 5) as f32 / 4.0) });
         ev.push(Event::NoteOff { offset: n as u32 - 1, key });
+        if b % 7 == 3 {
+            ev.push(Event::Choke { offset: (b * 11 % n) as u32, key: 35 + ((b + 9) % 47) as u8 });
+        }
         if b % 9 == 0 {
             ev.push(Event::Cc { offset: 100, number: 4, value: if b % 18 == 0 { 1.0 } else { 0.0 } });
         }
@@ -107,7 +110,7 @@ fn sources_add_up_to_the_mix() {
 fn a_piece_sounds_in_its_own_source() {
     let mut kit = Instrument::new(SR);
     kit.p.set(Param::Sympathy, 0.0);
-    for (key, piece) in [(36u8, Piece::Kick), (38, Piece::Snare), (50, Piece::TomHigh), (47, Piece::TomMid), (41, Piece::TomLow), (42, Piece::HiHat), (49, Piece::Crash1), (57, Piece::Crash2), (51, Piece::Ride), (56, Piece::Percussion)] {
+    for (key, piece) in [(36u8, Piece::Kick), (38, Piece::Snare), (50, Piece::TomHigh), (47, Piece::TomMid), (41, Piece::TomLow), (42, Piece::HiHat), (49, Piece::Crash1), (57, Piece::Crash2), (51, Piece::Ride), (52, Piece::China), (56, Piece::Percussion)] {
         kit.all_notes_off();
         let (_, _, src) = render_all(&mut kit, &[Event::NoteOn { offset: 10, key, velocity: 0.8 }], 9600);
         let want = DEFAULT_SOURCES[piece as usize].unwrap() as usize;
@@ -161,6 +164,74 @@ fn instrument_api() {
     k2.note_on(49, 90);
     k2.process(&mut l, &mut r);
     assert!(l.iter().any(|x| x.abs() > 1e-4));
+}
+
+fn energy(x: &[f32]) -> f64 {
+    x.iter().map(|v| (*v as f64).powi(2)).sum()
+}
+
+/// A choke grabs the cymbal: it falls far below its free ring within a fifth of a second, and a
+/// new stroke lets go of it (it rings as before).
+#[test]
+fn chokes_damp_the_cymbals() {
+    let n = (1.0 * SR) as usize;
+    let at = (0.3 * SR) as u32;
+    let late = (0.5 * SR) as usize..n;
+    for key in [49u8, 57, 51, 52, 53] {
+        let mut free = Instrument::new(SR);
+        let (fl, _, _) = render_all(&mut free, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }], n);
+        let mut held = Instrument::new(SR);
+        let (cl, _, _) = render_all(&mut held, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }, Event::Choke { offset: at, key }], n);
+        assert_eq!(&fl[..at as usize], &cl[..at as usize], "key {key}: nothing changes before the choke");
+        let (ef, ec) = (energy(&fl[late.clone()]), energy(&cl[late.clone()]));
+        assert!(ec < 1e-2 * ef, "key {key}: choked {ec:e} vs free {ef:e}");
+        // struck again after the choke: the hand has let go
+        let (rl, _, _) = render_all(&mut held, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }], n);
+        let mut again = Instrument::new(SR);
+        let (al, _, _) = render_all(&mut again, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }], n);
+        let (er, ea) = (energy(&rl[late.clone()]), energy(&al[late.clone()]));
+        assert!(er > 0.3 * ea, "key {key}: restruck {er:e} vs fresh {ea:e}");
+    }
+    // the ride's bow and bell are one cymbal: choking either grabs both
+    let mut kit = Instrument::new(SR);
+    let ev = [Event::NoteOn { offset: 0, key: 51, velocity: 0.8 }, Event::NoteOn { offset: 0, key: 53, velocity: 0.8 }, Event::Choke { offset: at, key: 53 }];
+    let (l, _, _) = render_all(&mut kit, &ev, n);
+    let mut f = Instrument::new(SR);
+    let (lf, _, _) = render_all(&mut f, &ev[..2], n);
+    assert!(energy(&l[late.clone()]) < 1e-2 * energy(&lf[late.clone()]));
+    // key pressure is the electronic kits' choke
+    let mut kit = Instrument::new(SR);
+    kit.note_on(49, 100);
+    let (mut l, mut r) = (vec![0.0f32; at as usize], vec![0.0f32; at as usize]);
+    kit.process(&mut l, &mut r);
+    kit.key_pressure(49, 1.0);
+    let (mut l, mut r) = (vec![0.0f32; n - at as usize], vec![0.0f32; n - at as usize]);
+    kit.process(&mut l, &mut r);
+    assert!(energy(&l[(0.2 * SR) as usize..]) < 1e-3 * energy(&fl_free_tail(49)));
+}
+
+fn fl_free_tail(key: u8) -> Vec<f32> {
+    let mut kit = Instrument::new(SR);
+    let (l, _, _) = render_all(&mut kit, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }], SR as usize);
+    l[(0.5 * SR) as usize..].to_vec()
+}
+
+/// The china (General MIDI 52) is its own cymbal, not a crash: another sound, in its own piece,
+/// sized by its own knob.
+#[test]
+fn the_china_is_its_own_cymbal() {
+    let n = (0.5 * SR) as usize;
+    let hit = |key: u8, kit: &mut Instrument| render_all(kit, &[Event::NoteOn { offset: 0, key, velocity: 0.8 }], n).0;
+    let china = hit(52, &mut Instrument::new(SR));
+    let crash = hit(49, &mut Instrument::new(SR));
+    assert!(energy(&china) > 0.0 && china != crash);
+    let mut big = Instrument::new(SR);
+    big.p.set(Param::ChinaSize, 1.0);
+    big.prepare();
+    assert!(hit(52, &mut big) != china, "chinaSize changes the china");
+    let mut kit = Instrument::new(SR);
+    kit.p.set(Param::ChinaSize, 0.0);
+    assert!(kit.needs_prepare(), "chinaSize is cymbal geometry");
 }
 
 /// Grouping: sources, their pieces and positions.

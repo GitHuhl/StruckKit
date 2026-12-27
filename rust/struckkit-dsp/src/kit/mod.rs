@@ -68,11 +68,13 @@ pub enum Piece {
     Crash1,
     Crash2,
     Ride,
+    /// the china, upturned edge and all
+    China,
     /// the hand drums and the small percussion (congas, bongos, timbales, cowbell, claves,
     /// wood blocks, triangle, agogo), set up together in front of the kit
     Percussion,
 }
-pub const PIECES: usize = 10;
+pub const PIECES: usize = 11;
 
 /// Where a piece sits and how big it is, for seating it in a room. Metres, from the kit's centre
 /// on the floor (the middle of its footprint, about 0.5 m in front of the drummer's seat): `x`
@@ -92,7 +94,7 @@ pub struct PieceInfo {
 }
 
 impl Piece {
-    pub const ALL: [Piece; PIECES] = [Piece::Kick, Piece::Snare, Piece::TomHigh, Piece::TomMid, Piece::TomLow, Piece::HiHat, Piece::Crash1, Piece::Crash2, Piece::Ride, Piece::Percussion];
+    pub const ALL: [Piece; PIECES] = [Piece::Kick, Piece::Snare, Piece::TomHigh, Piece::TomMid, Piece::TomLow, Piece::HiHat, Piece::Crash1, Piece::Crash2, Piece::Ride, Piece::China, Piece::Percussion];
 
     pub fn index(self) -> usize {
         self as usize
@@ -112,6 +114,7 @@ impl Piece {
             Crash1 => Piece::Crash1,
             Crash2 => Piece::Crash2,
             Ride | RideBell => Piece::Ride,
+            China => Piece::China,
             _ => Piece::Percussion,
         })
     }
@@ -135,12 +138,13 @@ pub const PIECE_INFO: [PieceInfo; PIECES] = [
     pi("crash1", "Crash (20\")", 20.0, 0.0, [-0.40, 0.45, 1.35]),
     pi("crash2", "Crash (14\")", 14.0, 0.0, [0.30, 0.55, 1.40]),
     pi("ride", "Ride (21\")", 21.0, 0.0, [0.65, 0.25, 1.10]),
+    pi("china", "China (18\")", 18.0, 0.0, [0.75, 0.55, 1.45]),
     pi("percussion", "Percussion", 40.0, 0.0, [0.0, 0.80, 0.95]),
 ];
 
-/// The default grouping into eight sources: kick, snare, rack toms, floor tom, hi-hat, crashes,
-/// ride, percussion.
-pub const DEFAULT_SOURCES: [Option<u8>; PIECES] = [Some(0), Some(1), Some(2), Some(2), Some(3), Some(4), Some(5), Some(5), Some(6), Some(7)];
+/// The default grouping into eight sources: kick, snare, rack toms, floor tom, hi-hat, crashes
+/// (and the china), ride, percussion.
+pub const DEFAULT_SOURCES: [Option<u8>; PIECES] = [Some(0), Some(1), Some(2), Some(2), Some(3), Some(4), Some(5), Some(5), Some(6), Some(5), Some(7)];
 
 // ---- events ----
 
@@ -151,6 +155,9 @@ pub enum Event {
     NoteOn { offset: u32, key: u8, velocity: f32 },
     /// Its note let go (the drum rings on; its voice is freed once silent).
     NoteOff { offset: u32, key: u8 },
+    /// A hand grabs the piece this key plays (a choke): a crash, china or ride is damped at its
+    /// edge until struck again; the hats and the triangle stop as their choke groups do.
+    Choke { offset: u32, key: u8 },
     /// A controller, value 0..=1: 4 is the hi-hat pedal (0 open, 1 closed); 120 and 123 silence.
     Cc { offset: u32, number: u8, value: f32 },
     /// A parameter set (clamped to its range).
@@ -160,7 +167,7 @@ pub enum Event {
 impl Event {
     pub fn offset(&self) -> u32 {
         match *self {
-            Event::NoteOn { offset, .. } | Event::NoteOff { offset, .. } | Event::Cc { offset, .. } | Event::Param { offset, .. } => offset,
+            Event::NoteOn { offset, .. } | Event::NoteOff { offset, .. } | Event::Choke { offset, .. } | Event::Cc { offset, .. } | Event::Param { offset, .. } => offset,
         }
     }
 }
@@ -430,6 +437,28 @@ impl Instrument {
         }
     }
 
+    /// A choke: a hand grabs the piece `key` plays (every voice sounding on it, e.g. the ride's
+    /// bow and bell together), damping its edge until it is struck again.
+    pub fn choke(&mut self, key: i32) {
+        if !(0..128).contains(&key) {
+            return;
+        }
+        let Some(piece) = Piece::of(voice::drum_for_note(key as u8, self.p.get_int(Param::KeyMap))) else { return };
+        for s in self.slots.iter_mut() {
+            if matches!(s.state, State::Active | State::Deactivating) && Piece::of(s.dsp.drum) == Some(piece) {
+                s.dsp.choke();
+            }
+        }
+    }
+
+    /// Polyphonic key pressure (aftertouch), 0..1: the electronic kits' choke, a hand squeezing the
+    /// cymbal's edge pad. Pressure past half chokes the piece the key plays.
+    pub fn key_pressure(&mut self, key: i32, value: f32) {
+        if value > 0.5 {
+            self.choke(key);
+        }
+    }
+
     /// A controller, value 0..1. CC 4 is the hi-hat pedal (0 open, 1 closed); 120 / 123 silence.
     pub fn cc(&mut self, number: i32, value: f32) {
         if number == 120 || number == 123 {
@@ -469,6 +498,7 @@ impl Instrument {
                 }
             }
             Event::NoteOff { key, .. } => self.note_off(key as i32),
+            Event::Choke { key, .. } => self.choke(key as i32),
             Event::Cc { number, value, .. } => self.cc(number as i32, value),
             Event::Param { param, value, .. } => self.p.set(param, value),
         }

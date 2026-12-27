@@ -52,6 +52,15 @@ const BOTTOM_RADIATION: f64 = 0.6;
 const BOTTOM_BUDGET: usize = 1024;
 const STRIKE_MAX: usize = 4096;
 const CACHE_SIZE: usize = 24;
+/// The gripping hand: the patch of edge it covers (its angular span, about 9 cm of a 20" rim, both
+/// faces), from this radius out, centred on the strike's side.
+/// How much of a flange's curvature stiffening its modes feel: a narrow band, it lets most
+/// modes bend round it without stretching (an inextensional share, as the in-plane factor).
+const FLANGE_STRETCH: f64 = IN_PLANE_FACTOR * IN_PLANE_FACTOR;
+const GRIP_SPAN: f64 = 0.35;
+const GRIP_R0: f64 = 0.88;
+const GRIP_RADIAL: usize = 4;
+const GRIP_ANGLE: f64 = 0.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -74,6 +83,10 @@ pub struct Config {
     pub hat_lift_hz: f64,
     pub hat_tilt_hz: f64,
     pub hat_clutch_q: f64,
+    /// A china's flange: where its upturned edge starts (fraction of the radius; 1: no flange).
+    pub flange_start: f64,
+    /// The flange's radius of curvature (mm; its upturn bends the opposite way to the dome).
+    pub flange_radius_mm: f64,
 }
 
 impl Default for Config {
@@ -98,6 +111,8 @@ impl Default for Config {
             hat_lift_hz: 30.0,
             hat_tilt_hz: 60.0,
             hat_clutch_q: 2.0,
+            flange_start: 1.0,
+            flange_radius_mm: 0.0,
         }
     }
 }
@@ -125,6 +140,8 @@ struct Tables {
     bk: Vec<f32>,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    /// each mode's decay rate (1/s) per N·s/m of a hand gripping the edge ([`ShellCymbal::set_grip`])
+    grip: Vec<f32>,
     kb_min: f32,
     kb_max: f32,
     two_c: f64,
@@ -158,6 +175,7 @@ impl Tables {
             strike: vec![0.0; 8],
             ak: vec![0.0; 8],
             bk: vec![0.0; 8],
+            grip: vec![0.0; 8],
             out_l: vec![0.0; 8],
             out_r: vec![0.0; 8],
             kb_min: -1.0e30,
@@ -211,17 +229,55 @@ struct Cand {
     table: Option<usize>,
 }
 
-/// Every mode of a plate below f_top, frequency-sorted.
-fn collect(cp: f64, f_ring: f64, f_top: f64) -> Vec<Cand> {
-    let f_of = |m: i32, n: i32, lam: f64| {
+/// A mode's radial integrals on the unit disc: (∫φ² r dr, the part of it beyond `r0`,
+/// ∫φ r dr inside `r0`, ∫φ r dr beyond it).
+fn radial_moments(table: Option<usize>, m: i32, lam: f64, r0: f64) -> (f64, f64, f64, f64) {
+    const Q: usize = 64;
+    let (mut all, mut out, mut m_in, mut m_out) = (0.0, 0.0, 0.0, 0.0);
+    for q in 0..Q {
+        let r = (q as f64 + 0.5) / Q as f64;
+        let phi = shape_at(table, m, lam, r);
+        let w = r / Q as f64;
+        all += phi * phi * w;
+        if r >= r0 {
+            out += phi * phi * w;
+            m_out += phi * w;
+        } else {
+            m_in += phi * w;
+        }
+    }
+    (all, out, m_in, m_out)
+}
+
+/// A china's upturned edge: where it starts (fraction of the radius) and its ring frequency
+/// (sheet speed / 2π R, R its radius of curvature).
+#[derive(Clone, Copy)]
+struct Flange {
+    start: f64,
+    f_ring: f64,
+}
+
+/// Every mode of a plate below f_top, frequency-sorted. The membrane stiffening of each mode is
+/// its curvature-squared share: the dome's over the bow, the flange's (if any) over the edge
+/// (the shell's strain energy κ²φ², integrated over where each curvature holds).
+fn collect(cp: f64, f_ring: f64, f_top: f64, flange: Option<Flange>) -> Vec<Cand> {
+    let f_of = |m: i32, n: i32, lam: f64, table: Option<usize>| {
         let fp = cp * lam * lam;
         let nn = (n + 1) as f64;
         let g = nn * nn / (nn * nn + 0.25 * (m * m) as f64);
-        (fp * fp + g * f_ring * f_ring).sqrt()
+        let ring2 = match flange {
+            None => f_ring * f_ring,
+            Some(fl) => {
+                let (all, edge, _, _) = radial_moments(table, m, lam, fl.start);
+                let e = if all > 0.0 { edge / all } else { 0.0 };
+                f_ring * f_ring * (1.0 - e) + FLANGE_STRETCH * fl.f_ring * fl.f_ring * e
+            }
+        };
+        (fp * fp + g * ring2).sqrt()
     };
     let mut v = Vec::new();
     for (k, p) in PLATE_MODES.iter().enumerate() {
-        let f = f_of(p.m, p.n, p.lam);
+        let f = f_of(p.m, p.n, p.lam, Some(k));
         if f < f_top {
             v.push(Cand { f, m: p.m, n: p.n, lam: p.lam, table: Some(k) });
         }
@@ -234,7 +290,7 @@ fn collect(cp: f64, f_ring: f64, f_top: f64) -> Vec<Cand> {
             if lam < PLATE_TABLE_LAM_MAX {
                 continue;
             }
-            let f = f_of(m, n, lam);
+            let f = f_of(m, n, lam, None);
             if !(f < f_top) {
                 break;
             }
@@ -270,6 +326,7 @@ struct Raw {
     ss: Vec<f32>,
     mo: Vec<i32>,
     fq: Vec<f64>,
+    gp: Vec<f32>,
 }
 
 fn build(c: &Config, sr: f64) -> Tables {
@@ -287,7 +344,12 @@ fn build(c: &Config, sr: f64) -> Tables {
     let f_max = c.max_freq.min(0.45 * sr);
     let dt = 1.0 / sr;
 
-    let all = collect(cp, f_ring, f_max);
+    let flange = if c.flange_start < 1.0 && c.flange_radius_mm > 0.0 {
+        Some(Flange { start: c.flange_start.max(0.5), f_ring: sheet_speed() / (2.0 * PI * c.flange_radius_mm * 1e-3) })
+    } else {
+        None
+    };
+    let all = collect(cp, f_ring, f_max, flange);
     let pressed = c.hat && c.hat_press_n > 0.0;
     let bottom = c.hat && !pressed;
     let mut raw = Raw::default();
@@ -311,15 +373,40 @@ fn build(c: &Config, sr: f64) -> Tables {
             }
             let phi_s = if is_bottom { 0.0 } else { shape_at(x.table, x.m, x.lam, r_s) };
             let mut mean = 0.0;
+            let mut mean_edge = 0.0;
             if x.m == 0 && !is_bottom {
                 let q_n = 256;
+                let r0 = flange.map_or(2.0, |f| f.start);
                 for q in 0..q_n {
                     let r = (q as f64 + 0.5) / q_n as f64;
-                    mean += shape_at(x.table, 0, x.lam, r) * r;
+                    let v = shape_at(x.table, 0, x.lam, r) * r;
+                    if r >= r0 {
+                        mean_edge += v;
+                    } else {
+                        mean += v;
+                    }
                 }
                 mean *= 2.0 * PI / q_n as f64;
+                mean_edge *= 2.0 * PI / q_n as f64;
             }
-            let ak = if is_bottom { 0.0 } else { 2.0 / (PI * rc) * mean };
+            // the stretch each mode drives: the curvature times its mean displacement (the flange
+            // curls the other way, so its share opposes the dome's)
+            let k_flange = if c.flange_radius_mm > 0.0 { 1.0 / (c.flange_radius_mm * 1e-3) } else { 0.0 };
+            let ak = if is_bottom { 0.0 } else { 2.0 / PI * (mean / rc - IN_PLANE_FACTOR * mean_edge * k_flange) };
+            // a hand on the edge: a damper spread over a patch of rim, so each mode loses
+            // D <ψ²>_patch / 2M per second (per N·s/m of D), M its modal mass
+            let (grip_norm, grip_edge) = if is_bottom {
+                (1.0, 0.0)
+            } else {
+                let (all, _, _, _) = radial_moments(x.table, x.m, x.lam, 2.0);
+                let mut e = 0.0;
+                for q in 0..GRIP_RADIAL {
+                    let r = GRIP_R0 + (1.0 - GRIP_R0) * (q as f64 + 0.5) / GRIP_RADIAL as f64;
+                    let v = shape_at(x.table, x.m, x.lam, r.min(0.999));
+                    e += v * v / GRIP_RADIAL as f64;
+                }
+                (all, e)
+            };
             let bk = if is_bottom { 0.0 } else { x.lam * x.lam / (2.0 * PI * ax * ax) };
             let k_ac = 2.0 * PI * x.f / SPEED_OF_SOUND;
             let alpha = (2.0 * PI * x.f * kb * hx).sqrt() / SPEED_OF_SOUND;
@@ -369,6 +456,16 @@ fn build(c: &Config, sr: f64) -> Tables {
                 raw.ss.push((ss * bs) as f32);
                 raw.mo.push(x.m);
                 raw.fq.push(f);
+                let (ang_mean, ang_int) = if x.m == 0 {
+                    (1.0, 2.0 * PI)
+                } else {
+                    let md = x.m as f64 * GRIP_SPAN;
+                    let sinc = (md).sin() / md;
+                    let c2 = (2.0 * x.m as f64 * (GRIP_ANGLE - psi)).cos() * 0.5 * sinc;
+                    (if part == 0 { 0.5 + c2 } else { 0.5 - c2 }, PI)
+                };
+                let modal_mass = DENSITY * hx * ax * ax * ang_int * grip_norm;
+                raw.gp.push(if modal_mass > 0.0 { (grip_edge * ang_mean / (2.0 * modal_mass)) as f32 } else { 0.0 });
             }
         }
     };
@@ -401,13 +498,14 @@ fn build(c: &Config, sr: f64) -> Tables {
             raw.ss.push(0.0);
             raw.mo.push(if kind == 0 { 0 } else { 1 });
             raw.fq.push(gf);
+            raw.gp.push(0.0);
         }
     }
     t.n_top = raw.a1.len();
     if bottom {
         let hb = h * BOTTOM_THICK;
         let cpb = hb * kb / (2.0 * PI * a * a);
-        let all_b = collect(cpb, f_ring, f_max.min(BOTTOM_MAX_HZ));
+        let all_b = collect(cpb, f_ring, f_max.min(BOTTOM_MAX_HZ), None);
         let mut dummy = 0.0;
         emit(&mut raw, &mut dummy, &all_b, hb, a, c.max_t60, BOTTOM_RADIATION, c.seed.wrapping_mul(7).wrapping_add(3), true, budget);
     }
@@ -441,6 +539,7 @@ fn build(c: &Config, sr: f64) -> Tables {
     t.bk = perm(&raw.bk);
     t.out_l = perm(&raw.ol);
     t.out_r = perm(&raw.or);
+    t.grip = perm(&raw.gp);
     let mut rim = vec![vec![0.0f32; pad]; CONTACTS];
     let mut slip = vec![vec![0.0f32; pad]; CONTACTS];
     for j in 0..CONTACTS {
@@ -643,6 +742,7 @@ pub struct ShellCymbal {
     sum_t: f64,
     clamp_rate: f64,
     clamped: bool,
+    grip: f64,
 }
 
 impl Default for ShellCymbal {
@@ -679,6 +779,7 @@ impl Default for ShellCymbal {
             sum_t: 0.0,
             clamp_rate: 0.0,
             clamped: false,
+            grip: 0.0,
         }
     }
 }
@@ -823,6 +924,7 @@ impl ShellCymbal {
     }
 
     pub fn reset(&mut self) {
+        self.grip = 0.0;
         self.clamp_rate = 0.0;
         self.clamped = false;
         self.last_peak = 0.0;
@@ -948,11 +1050,27 @@ impl ShellCymbal {
                 self.x0[k] *= g;
             }
         }
+        if self.grip > 0.0 {
+            let s = -(self.grip * n as f64 / self.sample_rate) as f32;
+            let c = self.t.count;
+            let gr = &self.t.grip;
+            for k in 0..c {
+                let g = (s * gr[k]).exp();
+                self.x1[k] *= g;
+                self.x0[k] *= g;
+            }
+        }
         let mut pk = 0.0f32;
         for i in 0..n {
             pk = pk.max(out_l[i].abs().max(out_r[i].abs()));
         }
         self.last_peak = pk;
+    }
+
+    /// A hand gripping the edge (a choke): its damping, N·s/m (0: let go). Takes effect from the
+    /// next block; each mode decays by how much it moves under the hand.
+    pub fn set_grip(&mut self, damping: f64) {
+        self.grip = damping.max(0.0);
     }
 
     /// Hats, live: the rest gap between the rims (mm at the clutch's centre line; < 0 pressed).

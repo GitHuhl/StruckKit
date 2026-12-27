@@ -28,6 +28,7 @@ pub enum Drum {
     TomHigh,
     Crash1,
     Crash2,
+    China,
     HatOpen,
     HatHalf,
     HatClosed,
@@ -107,7 +108,8 @@ pub fn drum_for_note_gm(note: u8) -> Drum {
         45 | 47 => Drum::TomMid,
         46 => Drum::HatOpen,
         48 | 50 => Drum::TomHigh,
-        49 | 52 => Drum::Crash1,
+        49 => Drum::Crash1,
+        52 => Drum::China,
         51 | 59 => Drum::Ride,
         53 => Drum::RideBell,
         55 | 57 => Drum::Crash2,
@@ -158,7 +160,7 @@ fn is_ride(d: Drum) -> bool {
     matches!(d, Drum::Ride | Drum::RideBell)
 }
 pub fn is_cymbal(d: Drum) -> bool {
-    matches!(d, Drum::Crash1 | Drum::Crash2) || is_ride(d) || is_hi_hat(d)
+    matches!(d, Drum::Crash1 | Drum::Crash2 | Drum::China) || is_ride(d) || is_hi_hat(d)
 }
 fn is_hand_drum(d: Drum) -> bool {
     matches!(d, Drum::CongaLow | Drum::CongaHigh | Drum::CongaMute | Drum::BongoLow | Drum::BongoHigh | Drum::TimbaleLow | Drum::TimbaleHigh)
@@ -383,6 +385,9 @@ pub struct DrumVoice {
     vel_amp: f32,
     rng: u32,
     choke_gain: f32,
+    /// a hand on a cymbal's edge: its damping now and where it is closing to (N·s/m)
+    grip: f64,
+    grip_target: f64,
     phys_gain: f32,
     phys_key: [f64; 8],
     pair_xb: [f64; 2],
@@ -443,6 +448,8 @@ impl DrumVoice {
             vel_amp: 1.0,
             rng: 0x1234567,
             choke_gain: 1.0,
+            grip: 0.0,
+            grip_target: 0.0,
             phys_gain: 1.0,
             phys_key: [0.0; 8],
             pair_xb: [0.0; 2],
@@ -499,6 +506,9 @@ impl DrumVoice {
         self.nz2 = 0.0;
         self.resid_z = [[0.0; 2]; RESIDUAL_BANDS];
         self.choke_gain = 1.0;
+        self.grip = 0.0;
+        self.grip_target = 0.0;
+        self.shell.set_grip(0.0);
     }
 
     /// ResetDrumKitModule.
@@ -1739,6 +1749,21 @@ const CRASH2_DOME: f64 = 0.11;
 const CRASH2_THINNER: f64 = 0.9;
 const CRASH_MAX_T60: f64 = 6.0;
 const RIDE_INCH: f64 = 21.0;
+// A china: an upturned flange round a thin, low-domed bow; the flange's curvature (its upturn of
+// about 12 mm over the outer 40 mm of an 18" gives a radius near 65 mm) stiffens and scrambles
+// the edge's modes and couples them strongly through the stretch: the trashy sound.
+const CHINA_MIN_INCH: f64 = 14.0;
+const CHINA_MAX_INCH: f64 = 22.0;
+const CHINA_DOME: f64 = 0.05;
+const CHINA_THINNER: f64 = 0.85;
+const CHINA_FLANGE_START: f64 = 0.84;
+const CHINA_FLANGE_RADIUS_MM: f64 = 65.0;
+/// Hammered and lathed for a short, dirty decay.
+const CHINA_LOSSIER: f64 = 1.6;
+/// A hand gripping a cymbal's edge to choke it: the flesh of palm and fingers on both faces as a
+/// damper (N·s/m), closing over a few milliseconds.
+pub(crate) const GRIP_DAMPING: f64 = 120.0;
+const GRIP_TAU: f64 = 0.012;
 const RIDE_HEAVIER: f64 = 1.7;
 const RIDE_DOME: f64 = 0.06;
 const RIDE_LONGER: f64 = 0.7;
@@ -1826,6 +1851,18 @@ fn cymbal_setup(p: &Params, d: Drum) -> CymbalGeom {
         c.hard_sec = 0.00005;
         return c;
     }
+    if d == Drum::China {
+        let stroke = p.get(Param::CrashStroke) as f64;
+        c.diameter_inch = map_lin(p.get(Param::ChinaSize), CHINA_MIN_INCH, CHINA_MAX_INCH);
+        c.thickness_mm = thick * CHINA_THINNER;
+        c.dome_rise = CHINA_DOME;
+        c.loss_factor = loss * CHINA_LOSSIER;
+        c.strike_radius = 0.80 + (0.55 - 0.80) * stroke;
+        c.seed = 61;
+        c.soft_sec = 0.00016 + (0.00008 - 0.00016) * stroke;
+        c.hard_sec = 0.00010 + (0.00005 - 0.00010) * stroke;
+        return c;
+    }
     let two = d == Drum::Crash2;
     let stroke = p.get(Param::CrashStroke) as f64;
     let size = p.get(if two { Param::CrashSize2 } else { Param::CrashSize });
@@ -1850,6 +1887,10 @@ fn shell_setup(p: &Params, d: Drum, cc: &CymbalGeom, pedal_live: bool) -> shell_
     c.strike_radius = cc.strike_radius;
     c.seed = cc.seed;
     c.hat = false;
+    if d == Drum::China {
+        c.flange_start = CHINA_FLANGE_START;
+        c.flange_radius_mm = CHINA_FLANGE_RADIUS_MM;
+    }
     if is_hi_hat(d) {
         c.tip_mass = SHELL_TIP_MASS;
         c.max_stick_speed = SHELL_TIP_SPEED;
@@ -1879,7 +1920,7 @@ fn shell_setup(p: &Params, d: Drum, cc: &CymbalGeom, pedal_live: bool) -> shell_
 
 /// The cymbal setups the kit can need, each with its own tables (with the pedal live, the three
 /// hat drums share one).
-pub(crate) const CYMBAL_KINDS: usize = 8;
+pub(crate) const CYMBAL_KINDS: usize = 9;
 const KIND_DRUM: [(Drum, bool); CYMBAL_KINDS] = [
     (Drum::Crash1, false),
     (Drum::Crash2, false),
@@ -1889,6 +1930,7 @@ const KIND_DRUM: [(Drum, bool); CYMBAL_KINDS] = [
     (Drum::HatHalf, false),
     (Drum::HatClosed, false),
     (Drum::HatOpen, true),
+    (Drum::China, false),
 ];
 pub(crate) fn cymbal_kind(d: Drum, pedal_live: bool) -> usize {
     match d {
@@ -1896,6 +1938,7 @@ pub(crate) fn cymbal_kind(d: Drum, pedal_live: bool) -> usize {
         Drum::Crash2 => 1,
         Drum::Ride => 2,
         Drum::RideBell => 3,
+        Drum::China => 8,
         _ if pedal_live => 7,
         Drum::HatOpen => 4,
         Drum::HatHalf => 5,
@@ -1979,6 +2022,10 @@ impl DrumVoice {
                 }
             }
         } else {
+            if self.grip_target > 0.0 || self.grip > 0.0 {
+                self.grip += (self.grip_target - self.grip) * (1.0 - (-(count as f64) / (GRIP_TAU * self.sample_rate)).exp());
+                self.shell.set_grip(self.grip);
+            }
             self.shell.process(out_l, out_r);
         }
         let gain = PA_TO_OUT as f32 * level;
@@ -1999,6 +2046,19 @@ impl DrumVoice {
     }
 
     // ---- MIDI and process ----
+
+    /// A hand grabs this voice's cymbal (a choke): its edge is damped until it is struck again.
+    /// Other drums with a choke group stop as the hats' and triangle's do.
+    pub fn choke(&mut self) {
+        if !self.playing && !self.pending_trigger {
+            return;
+        }
+        if is_cymbal(self.drum) && !is_hi_hat(self.drum) {
+            self.grip_target = GRIP_DAMPING;
+        } else if self.choke_group != NO_CHOKE_GROUP {
+            self.choked = true;
+        }
+    }
 
     /// Note-on (velocity 16-bit, > 0): assign the drum and claim its choke group; the strike starts
     /// at the next process call.

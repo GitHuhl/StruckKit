@@ -5,6 +5,15 @@ All notable changes to StruckKit. Versions follow the git tags; the format is
 
 ## [Unreleased]
 
+### Added
+
+- struckkit-dsp (the Rust crate): cymbal chokes. `Event::Choke` / `Instrument::choke` (and key
+  pressure past half, as electronic kits send) put a hand on the cymbal's edge: a damper over a
+  patch of rim, so each mode dies by how much it moves under the hand. A new stroke lets go.
+- struckkit-dsp: a china cymbal on General MIDI 52 (it played the crash), its own shell model with
+  an upturned flange that stiffens and couples the edge's modes; its own piece, and a `chinaSize`
+  knob (14" to 22").
+
 ## [0.9.2] - 2026-12-08
 
 No changes; released with the other products at 0.9.2.

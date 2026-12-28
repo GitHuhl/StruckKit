@@ -1402,7 +1402,7 @@ static constexpr double kAirFaceVolFlat = 0.05e-6, kAirFaceVolFelt = 2.0e-6;   /
 static constexpr double kAirLeakFlat    = 2.0e-7,  kAirLeakFelt    = 3.0e-4;   // m^2
 // Air radiation, dQ/dt -> pressure at 1 m: a monopole, rho / (4 pi r).
 static constexpr double kAirRadiation   = kRhoAir / (4.0 * M_PI * kListenR);
-static constexpr double kKickMicCloseGain = 20.0;   // 1 m / 5 cm: the near-field lift at Kick Mic = 1
+static constexpr double kKickMicCloseGain = 5.0;    // the near-field lift at Kick Mic = 1 (1 m / 5 cm would be 20: too much beater)
 // faces (estimates: felt in piano-hammer felt's range, hard plastic as Hertz on a ~2 cm face). The
 // head's stretching, not the face, sets most of the contact: ~10 ms at full strength to ~15 ms
 // soft, in line with measured stick-on-head contacts of 5-10 ms for a lighter striker.
